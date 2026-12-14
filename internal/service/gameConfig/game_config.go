@@ -6,6 +6,7 @@ import (
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/levelConfig"
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -179,7 +180,7 @@ func (p *GameConfig) GetClusterIni(clusterName string) (ClusterIni, error) {
 
 	clusterIni, err := fileUtils.ReadLnFile(clusterIniPath)
 	if err != nil {
-		panic("read cluster.ini file error: " + err.Error())
+		return ClusterIni{}, fmt.Errorf("read cluster.ini file: %w", err)
 	}
 	for _, value := range clusterIni {
 		if value == "" {
@@ -217,7 +218,11 @@ func (p *GameConfig) SaveClusterIni(clusterName string, clusterIni *ClusterIni) 
 }
 
 func (p *GameConfig) GetClusterToken(clusterName string) (string, error) {
-	return fileUtils.ReadFile(p.archive.ClusterTokenPath(clusterName))
+	tokenPath := p.archive.ClusterTokenPath(clusterName)
+	if err := fileUtils.CreateFileIfNotExists(tokenPath); err != nil {
+		return "", err
+	}
+	return fileUtils.ReadFile(tokenPath)
 }
 
 func (p *GameConfig) SaveClusterToken(clusterName string, token string) error {
@@ -225,15 +230,27 @@ func (p *GameConfig) SaveClusterToken(clusterName string, token string) error {
 }
 
 func (p *GameConfig) GetAdminList(clusterName string) ([]string, error) {
-	return fileUtils.ReadLnFile(p.archive.AdminlistPath(clusterName))
+	path := p.archive.AdminlistPath(clusterName)
+	if err := fileUtils.CreateFileIfNotExists(path); err != nil {
+		return nil, err
+	}
+	return fileUtils.ReadLnFile(path)
 }
 
 func (p *GameConfig) GetBlackList(clusterName string) ([]string, error) {
-	return fileUtils.ReadLnFile(p.archive.BlacklistPath(clusterName))
+	path := p.archive.BlacklistPath(clusterName)
+	if err := fileUtils.CreateFileIfNotExists(path); err != nil {
+		return nil, err
+	}
+	return fileUtils.ReadLnFile(path)
 }
 
 func (p *GameConfig) GetWhithList(clusterName string) ([]string, error) {
-	return fileUtils.ReadLnFile(p.archive.WhitelistPath(clusterName))
+	path := p.archive.WhitelistPath(clusterName)
+	if err := fileUtils.CreateFileIfNotExists(path); err != nil {
+		return nil, err
+	}
+	return fileUtils.ReadLnFile(path)
 }
 
 func (p *GameConfig) SaveAdminList(clusterName string, list []string) error {
