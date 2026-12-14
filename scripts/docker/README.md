@@ -29,17 +29,15 @@ docker pull ghcr.io/<owner>/dst-admin-go:latest
 ### 1. 构建镜像
 
 ```bash
-# 首先在项目根目录构建 Linux 二进制文件
+# 首先在项目根目录构建 Linux 二进制文件，并准备前端构建产物 dist/
 bash scripts/build_linux.sh
+# dist/ 需由配套前端项目构建后放到项目根目录；也可预先放在 scripts/docker/dist/
 
-# 进入 docker 目录
-cd scripts/docker
-
-# 构建并推送镜像（需要先登录 Docker Hub）
-bash docker_build.sh <version_tag>
+# 在项目根目录或 docker 目录运行均可；脚本会自动收集二进制、配置、static 和 dist
+bash scripts/docker/docker_build.sh <version_tag>
 
 # 示例
-bash docker_build.sh 1.6.1
+bash scripts/docker/docker_build.sh 1.6.1
 ```
 
 ### 2. 运行容器
