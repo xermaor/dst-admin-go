@@ -26,21 +26,25 @@ docker pull ghcr.io/<owner>/dst-admin-go:latest
 
 ## 手动构建
 
-### 1. 构建镜像
+在项目根目录放置前端仓库 `web/` 后，执行以下命令即可完成前端构建、Linux/amd64 后端编译、Docker 镜像构建和推送：
 
 ```bash
-# 首先在项目根目录构建 Linux 二进制文件，并准备前端构建产物 dist/
-bash scripts/build_linux.sh
-# dist/ 需由配套前端项目构建后放到项目根目录；也可预先放在 scripts/docker/dist/
-
-# 在项目根目录或 docker 目录运行均可；脚本会自动收集二进制、配置、static 和 dist
 bash scripts/docker/docker_build.sh <version_tag>
 
 # 示例
 bash scripts/docker/docker_build.sh 1.6.1
 ```
 
-### 2. 运行容器
+脚本只使用项目根目录的本地 `web/` 前端代码，运行 `pnpm update` 更新全部依赖、`pnpm install --frozen-lockfile` 安装锁定依赖，再执行 `pnpm run build`。之后编译 Go 后端并构建、推送 `hujinbo23/dst-admin-go:<version_tag>`。运行前需安装 Go、pnpm、Docker，并登录 Docker Hub。
+
+设置 `BAKE_GAME_SERVER=true` 会把 SteamCMD 和 DST 专服一起烘焙进镜像（镜像会显著变大）：
+
+```bash
+BAKE_GAME_SERVER=true bash scripts/docker/docker_build.sh 1.6.1
+```
+
+## 运行容器
+
 
 镜像已经在构建时内置了 steamcmd 和饥荒服务器本体，所以真正**必须**挂载的只有 `/app/data`
 （面板设置、存档、管理员账号）。下面这条命令就是一个可以直接跑起来的最小示例：
