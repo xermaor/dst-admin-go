@@ -4,7 +4,7 @@ set -euo pipefail
 TAG=${1:?用法: $0 <version_tag>}
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
-IMAGE="hujinbo23/dst-admin-go:$TAG"
+IMAGE="dst-admin-go:$TAG"
 BUILD_CONTEXT="$(mktemp -d)"
 trap 'rm -rf "$BUILD_CONTEXT"' EXIT
 
@@ -40,15 +40,19 @@ cd "$PROJECT_ROOT"
 echo "编译 Linux/amd64 后端..."
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$BUILD_CONTEXT/dst-admin-go" ./cmd/server
 cp -a "$PROJECT_ROOT/config.yml" "$BUILD_CONTEXT/config.yml"
+if [[ ! -d "$WEB_DIR/dist" ]]; then
+    echo "前端构建未生成目录: $WEB_DIR/dist" >&2
+    exit 1
+fi
+cp -a "$WEB_DIR/dist" "$BUILD_CONTEXT/dist"
 copy_dir static
 cp -a "$SCRIPT_DIR/Dockerfile" "$BUILD_CONTEXT/Dockerfile"
 cp -a "$SCRIPT_DIR/docker-entrypoint.sh" "$BUILD_CONTEXT/docker-entrypoint.sh"
 cp -a "$SCRIPT_DIR/docker_dst_config" "$BUILD_CONTEXT/docker_dst_config"
-
+ 
 echo "构建镜像 $IMAGE..."
 docker build \
     --build-arg "BAKE_GAME_SERVER=${BAKE_GAME_SERVER:-false}" \
     -t "$IMAGE" "$BUILD_CONTEXT"
 
-echo "推送镜像 $IMAGE..."
-docker push "$IMAGE"
+echo "镜像已生成: $IMAGE"

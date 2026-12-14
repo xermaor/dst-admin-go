@@ -1,0 +1,16 @@
+services:
+  dst-admin:
+    image: ${DST_ADMIN_IMAGE:-dst-admin-go:latest}
+    container_name: dst-admin
+    restart: unless-stopped
+    ports:
+      - "8082:8082"
+      - "10888:10888/udp"
+      - "10998:10998/udp"
+      - "10999:10999/udp"
+    volumes:
+      - ./data:/app/data
+      - ./steamcmd:/app/steamcmd
+      - ./dst-dedicated-server:/app/dst-dedicated-server
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}

@@ -26,16 +26,29 @@ docker pull ghcr.io/<owner>/dst-admin-go:latest
 
 ## 手动构建
 
-在项目根目录放置前端仓库 `web/` 后，执行以下命令即可完成前端构建、Linux/amd64 后端编译、Docker 镜像构建和推送：
+在项目根目录放置前端仓库 `web/` 后，执行以下命令即可完成前端构建、Linux/amd64 后端编译和 Docker 镜像构建：
 
 ```bash
-bash scripts/docker/docker_build.sh <version_tag>
-
-# 示例
 bash scripts/docker/docker_build.sh 1.6.1
 ```
 
-脚本只使用项目根目录的本地 `web/` 前端代码，运行 `pnpm update` 更新全部依赖、`pnpm install --frozen-lockfile` 安装锁定依赖，再执行 `pnpm run build`。之后编译 Go 后端并构建、推送 `hujinbo23/dst-admin-go:<version_tag>`。运行前需安装 Go、pnpm、Docker，并登录 Docker Hub。
+脚本只使用项目根目录的本地 `web/` 前端代码，运行 `pnpm update` 更新全部依赖、`pnpm install --frozen-lockfile` 安装锁定依赖，再执行 `pnpm run build`。随后编译 Go 后端，并把 `web/dist`、`static`、配置和二进制完整复制到临时 Docker context，避免 `COPY dist /app/dist` 找不到目录。脚本只构建本地镜像 `dst-admin-go:<version_tag>`，不执行推送。运行前需安装 Go、pnpm、Docker。
+
+### Compose 启动
+
+```bash
+cd scripts/docker
+mkdir -p data steamcmd dst-dedicated-server
+docker compose up -d
+```
+
+构建了非 `latest` 标签时：
+
+```bash
+DST_ADMIN_IMAGE=dst-admin-go:1.6.1 docker compose up -d
+```
+
+Compose 文件为 `scripts/docker/docker-compose.yml`。
 
 设置 `BAKE_GAME_SERVER=true` 会把 SteamCMD 和 DST 专服一起烘焙进镜像（镜像会显著变大）：
 
