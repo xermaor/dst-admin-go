@@ -1,5 +1,10 @@
-# 使用官方的Debian基础镜像
 FROM debian:bookworm-slim
+
+# 使用阿里云 Debian 源，提升国内构建和启动时依赖安装速度。
+RUN sed -i \
+    -e 's|deb.debian.org/debian|mirrors.aliyun.com/debian|g' \
+    -e 's|security.debian.org/debian-security|mirrors.aliyun.com/debian-security|g' \
+    /etc/apt/sources.list.d/debian.sources
 
 LABEL maintainer="hujinbo23 jinbohu23@outlook.com"
 LABEL description="DoNotStarveTogehter server panel written in golang.  github: https://github.com/hujinbo23/dst-admin-go"
