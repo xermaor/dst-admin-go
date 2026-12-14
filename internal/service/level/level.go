@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/go-ini/ini"
+	"gopkg.in/ini.v1"
 )
 
 // LevelService 关卡服务结构体
