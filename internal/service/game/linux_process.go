@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -117,21 +118,28 @@ func (p *LinuxProcess) shutdownLevel(clusterName, levelName string) error {
 	if !ok {
 		return nil
 	}
-	shell := "screen -S \"" + p.SessionName(clusterName, levelName) + "\" -p 0 -X stuff \"c_shutdown(true)\\n\""
-	log.Println("正在shutdown世界", "cluster: ", clusterName, "level: ", levelName, "command: ", shell)
-	_, err = shellUtils.Shell(shell)
-	return err
+	log.Println("正在shutdown世界", "cluster: ", clusterName, "level: ", levelName)
+	return p.Command(clusterName, levelName, "c_shutdown(true)")
 }
 
 func (p *LinuxProcess) killLevel(clusterName, level string) error {
-
-	if ok, err := p.Status(clusterName, level); err != nil || !ok {
-		return nil
+	pids, err := levelProcessPIDs(clusterName, level)
+	if err != nil {
+		return err
 	}
-	cmd := " ps -ef | grep -v grep | grep -v tail |grep '" + clusterName + "'|grep " + level + " |sed -n '1P'|awk '{print $2}' |xargs kill -9"
-	log.Println("正在kill世界", "cluster: ", clusterName, "level: ", level, "command: ", cmd)
-	_, err := shellUtils.Shell(cmd)
-	return err
+	var errs []error
+	for _, pid := range pids {
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		log.Println("正在kill世界", "pid:", pid, "cluster: ", clusterName, "level: ", level)
+		if err := proc.Kill(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (p *LinuxProcess) Stop(clusterName, levelName string) error {
@@ -242,13 +250,11 @@ func (p *LinuxProcess) stopAll(clusterName string) error {
 }
 
 func (p *LinuxProcess) Status(clusterName, levelName string) (bool, error) {
-	cmd := " ps -ef | grep -v grep | grep -v tail |grep '" + clusterName + "'|grep " + levelName + " |sed -n '1P'|awk '{print $2}' "
-	result, err := shellUtils.Shell(cmd)
+	pids, err := levelProcessPIDs(clusterName, levelName)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
-	res := strings.Split(result, "\n")[0]
-	return res != "", nil
+	return len(pids) > 0, nil
 }
 
 func (p *LinuxProcess) Command(clusterName, levelName, command string) error {
@@ -267,25 +273,12 @@ func (p *LinuxProcess) Command(clusterName, levelName, command string) error {
 }
 
 func (p *LinuxProcess) PsAuxSpecified(clusterName, levelName string) DstPsAux {
-	dstPsAux := DstPsAux{}
-	cmd := "ps -aux | grep -v grep | grep -v tail | grep " + clusterName + "  | grep " + levelName + " | sed -n '2P' |awk '{print $3, $4, $5, $6}'"
-
-	info, err := shellUtils.Shell(cmd)
+	aux, err := levelProcessStats(clusterName, levelName)
 	if err != nil {
-		log.Println(cmd + " error: " + err.Error())
-		return dstPsAux
+		log.Println("读取进程状态失败:", err)
+		return DstPsAux{}
 	}
-	if info == "" {
-		return dstPsAux
-	}
-
-	arr := strings.Split(info, " ")
-	dstPsAux.CpuUage = strings.Replace(arr[0], "\n", "", -1)
-	dstPsAux.MemUage = strings.Replace(arr[1], "\n", "", -1)
-	dstPsAux.VSZ = strings.Replace(arr[2], "\n", "", -1)
-	dstPsAux.RSS = strings.Replace(arr[3], "\n", "", -1)
-
-	return dstPsAux
+	return aux
 }
 
 const (

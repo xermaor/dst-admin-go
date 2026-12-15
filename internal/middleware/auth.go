@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"dst-admin-go/internal/service/login"
-	"log"
 	"net/http"
 	"strings"
 
@@ -10,43 +9,41 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var (
-	whitelist = []string{"/api/login", "/api/logout", "/ws", "/api/dst-static", "/api/init", "/api/install/steamcmd"}
-)
+// publicPaths lists endpoints that must be reachable before login. Do not use
+// substring matching here: any non-/api route would otherwise bypass auth.
+var publicPaths = []string{"/api/login", "/api/logout", "/ws", "/api/dst-static", "/api/init", "/api/install/steamcmd"}
 
-func apiFilter(s []string, str string) bool {
-	//开放不是 /api 开头接口
-	if !strings.Contains(str, "/api") {
+func isPublicPath(path string) bool {
+	if path == "/api/dst-static" || strings.HasPrefix(path, "/api/dst-static/") {
 		return true
 	}
-	for _, v := range s {
-		if v == str {
+	for _, v := range publicPaths {
+		if v == path {
 			return true
 		}
 	}
 	return false
 }
+
 func Authentication(loginService *login.LoginService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
-		if apiFilter(whitelist, path) {
+		if isPublicPath(path) {
 			c.Next()
 			return
 		}
 		session := sessions.Default(c)
 		username := session.Get("username")
-		log.Println("username:", username)
 		if username == nil {
 			if loginService.IsWhiteIP(c) {
 				loginService.DirectLogin(c)
-				log.Println("white ip login", c.ClientIP())
 				c.Next()
 				return
 			}
 			c.AbortWithStatus(http.StatusUnauthorized)
-		} else {
-			c.Next()
+			return
 		}
+		c.Next()
 	}
 }
 

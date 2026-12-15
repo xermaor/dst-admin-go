@@ -18,9 +18,10 @@ import (
 type PathResolver struct {
 	homePath  string
 	dstConfig dstConfig.Config
+	cfg       *config.Config
 }
 
-func NewPathResolver(dstConfig dstConfig.Config) (*PathResolver, error) {
+func NewPathResolver(cfg *config.Config, dstConfig dstConfig.Config) (*PathResolver, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		// systemd services can run without HOME set; keep the resolver usable so
@@ -31,13 +32,14 @@ func NewPathResolver(dstConfig dstConfig.Config) (*PathResolver, error) {
 	return &PathResolver{
 		homePath:  home,
 		dstConfig: dstConfig,
+		cfg:       cfg,
 	}, nil
 }
 
 func (r *PathResolver) KleiBasePath(clusterName string) string {
 	config, err := r.dstConfig.GetDstConfig(clusterName)
 	if err != nil {
-		log.Panic(err)
+		log.Println("读取 dst 配置失败:", err)
 	}
 	persistentStorageRoot := config.Persistent_storage_root
 	confDir := config.Conf_dir
@@ -196,7 +198,10 @@ func (r *PathResolver) GetLocalDstVersion(clusterName string) (int64, error) {
 }
 
 func (r *PathResolver) GetLastDstVersion() (int64, error) {
-	url := config.Cfg.DstVersionUrl
+	url := "http://ver.tugos.cn/getLocalVersion"
+	if r.cfg != nil && r.cfg.DstVersionUrl != "" {
+		url = r.cfg.DstVersionUrl
+	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {

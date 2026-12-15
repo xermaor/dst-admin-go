@@ -32,18 +32,11 @@ func Get_stamp_day(start_time, end_time time.Time) (args []int64) {
 }
 
 func Get_stamp_month(start_time, end_time time.Time) (args []int64) {
-
-	t1 := Bod(start_time)
-	t2 := Bod(end_time)
-
-	sInt := t1.Unix()
-	eInt := t2.Unix()
-	args = append(args, sInt)
-	for {
-		sInt += 2592000000
-		if sInt > eInt {
-			return
-		}
-		args = append(args, sInt)
+	t := time.Date(start_time.Year(), start_time.Month(), 1, 0, 0, 0, 0, start_time.Location())
+	end := Bod(end_time)
+	for !t.After(end) {
+		args = append(args, t.UnixMilli()-8*60*60*1000)
+		t = t.AddDate(0, 1, 0)
 	}
+	return
 }

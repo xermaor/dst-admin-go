@@ -93,7 +93,10 @@ func (h *ScheduleHandler) AddJobTask(ctx *gin.Context) {
 		return
 	}
 
-	if !validateLevelName(ctx, jobTask.LevelName) || !validateUUID(ctx, jobTask.Uuid) {
+	if jobTask.LevelName != "" && !validateDisplayName(ctx, "levelName", jobTask.LevelName) {
+		return
+	}
+	if !validateUUID(ctx, jobTask.Uuid) {
 		return
 	}
 

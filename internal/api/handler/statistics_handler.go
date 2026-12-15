@@ -1,303 +1,148 @@
 package handler
 
 import (
-	"dst-admin-go/internal/database"
-	"dst-admin-go/internal/model"
 	"dst-admin-go/internal/pkg/response"
-	"dst-admin-go/internal/pkg/utils"
-	"fmt"
-	"log"
+	"dst-admin-go/internal/service/statistics"
+	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
 type StatisticsHandler struct {
+	service *statistics.Service
 }
 
-func NewStatisticsHandler() *StatisticsHandler {
-	return &StatisticsHandler{}
-}
-
-type UserStatistics struct {
-	Count int       `json:"y"`
-	Date  time.Time `json:"x"`
-}
-
-type TopStatistics struct {
-	Id         int    `json:"id"`
-	Count      int    `json:"count"`
-	Name       string `json:"name"`
-	KuId       string `json:"kuId"`
-	SteamId    string `json:"steamId"`
-	Role       string `json:"role"`
-	ActionDesc string `json:"actionDesc"`
-	CreatedAt  string `json:"createdAt"`
-}
-
-type RoleRateStatistics struct {
-	Role  string `json:"role"`
-	Count int    `json:"count"`
-}
-
-func findStamp(stamp int64, data []UserStatistics) *UserStatistics {
-	for _, d := range data {
-		unix := utils.Bod(d.Date).UnixMilli()
-		if unix == stamp {
-			return &d
-		}
-	}
-	return nil
+func NewStatisticsHandler(service *statistics.Service) *StatisticsHandler {
+	return &StatisticsHandler{service: service}
 }
 
 func (s *StatisticsHandler) RegisterRoute(router *gin.RouterGroup) {
-
 	router.GET("/api/statistics/active/user", s.CountActiveUser)
 	router.GET("/api/statistics/top/death", s.TopDeaths)
 	router.GET("/api/statistics/top/login", s.TopUserLoginimes)
 	router.GET("/api/statistics/top/active", s.TopUserActiveTimes)
 	router.GET("/api/statistics/rate/role", s.CountRoleRate)
 	router.GET("/api/statistics/regenerate", s.LastThNRegenerate)
+}
 
+func parseStatDate(ctx *gin.Context, key string) (time.Time, error) {
+	raw := ctx.Query(key)
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return parsed, nil
+	}
+	if parsed, err := time.Parse("2006-01-02T15:04:05.000Z", raw); err == nil {
+		return parsed, nil
+	}
+	return time.Time{}, errors.New(key + " 时间格式无效")
+}
+
+func parseStatLimit(ctx *gin.Context) (int, error) {
+	raw := ctx.Query("N")
+	if raw == "" {
+		return 0, nil
+	}
+	return strconv.Atoi(raw)
+}
+
+func (s *StatisticsHandler) fail(ctx *gin.Context, message string, err error) {
+	message += ": " + err.Error()
+	ctx.JSON(http.StatusInternalServerError, response.Response{Code: 500, Msg: message})
 }
 
 func (s *StatisticsHandler) CountActiveUser(ctx *gin.Context) {
-
-	unit := ctx.Query("unit")
-	startDate := startDate(ctx)
-	endDate := endDate(ctx)
-	log.Println("unit", unit, "startTime", startDate, "endTime", endDate)
-
-	db := database.Db
-	var data1 []UserStatistics
-	var data2 []UserStatistics
-	var stamps []int64
-	//database.Raw("select count(distinct name), day(create_at) from player_logs  where create_at between ? and ? group by month(create_at), day(create_at)", "2023-02-25T16:24:33.2960449+08:00", "2023-02-25T15:59:15.5348647+08:00").Scan(&data)
-	if unit == "MONTH" {
-		db.Raw("select count(distinct name) as count,created_at as date from player_logs where created_at between ? and ? group by strftime('%Y',created_at),strftime('%m',created_at)", startDate, endDate).Scan(&data1)
-		db.Raw("select count(name) as count,created_at as date from player_logs where created_at between ? and ? and action like '[JoinAnnouncement]' group by strftime('%Y',created_at),strftime('%m',created_at)", startDate, endDate).Scan(&data2)
+	start, err := parseStatDate(ctx, "startDate")
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
 	}
-	if unit == "DAY" {
-		sql1 := `
-		select
-			count(distinct name) as count,created_at as date
-		from player_logs
-		where created_at between ? and ?
-		group by strftime('%m',created_at),strftime('%d',created_at)
-		`
-		sql2 := `
-		select
-			count(name) as count,created_at as date
-		from player_logs
-		where created_at between ? and ? and action like '[JoinAnnouncement]'
-		group by strftime('%m',created_at),strftime('%d',created_at)
-		`
-		db.Raw(sql1, startDate, endDate).Scan(&data1)
-		db.Raw(sql2, startDate, endDate).Scan(&data2)
-
-		// database.Raw("select count(distinct name) as count,created_at as date from player_logs where action like '[JoinAnnouncement]' group by strftime('%m',created_at),strftime('%d',created_at)").Scan(&data1)
-		// database.Raw("select count(name) as count,created_at as date from player_logs where action like '[JoinAnnouncement]' group by strftime('%m',created_at),strftime('%d',created_at)").Scan(&data2)
-
-		stamps = utils.Get_stamp_day(startDate, endDate)
+	end, err := parseStatDate(ctx, "endDate")
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
 	}
-
-	var axis struct {
-		X  []int64 `json:"x"`
-		Y1 []int   `json:"y1"`
-		Y2 []int   `json:"y2"`
-	}
-	log.Println("data1", data1)
-	log.Println("data1", data2)
-	//填充数据
-	// var stamp []int64;
-	for _, stamp := range stamps {
-		axis.X = append(axis.X, stamp)
-
-		if d := findStamp(stamp, data1); d != nil {
-			axis.Y1 = append(axis.Y1, d.Count)
-		} else {
-			axis.Y1 = append(axis.Y1, 0)
+	axis, err := s.service.CountActiveUser(ctx.Query("unit"), start, end)
+	if err != nil {
+		if errors.Is(err, statistics.ErrInvalidUnit) {
+			ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+			return
 		}
-		if d := findStamp(stamp, data2); d != nil {
-			axis.Y2 = append(axis.Y2, d.Count)
-		} else {
-			axis.Y2 = append(axis.Y2, 0)
-		}
+		s.fail(ctx, "查询统计失败", err)
+		return
 	}
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: axis,
-	})
-}
-
-func (s *StatisticsHandler) CountLoginUser(ctx *gin.Context) {
-
-	unit := ctx.Query("unit")
-	startDate := startDate(ctx)
-	endDate := endDate(ctx)
-	fmt.Println("unit", unit, "startTime", startDate, "endTime", endDate)
-
-	db := database.Db
-	var data []UserStatistics
-	if unit == "MONTH" {
-		db.Raw("select count(name) as count,created_at as date from player_logs where created_at between ? and ? group by strftime('%Y',created_at),strftime('%m',created_at)", startDate, endDate).Scan(&data)
-	}
-	if unit == "DAY" {
-		db.Raw("select count(name) as count,created_at as date from player_logs where created_at between ? and ? group by strftime('%m',created_at),strftime('%d',created_at)", startDate, endDate).Scan(&data)
-	}
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: data,
-	})
+	response.OkWithData(axis, ctx)
 }
 
 func (s *StatisticsHandler) TopUserActiveTimes(ctx *gin.Context) {
-	N := ctx.Query("N")
-
-	// startTime, _ := time.Parse("2006-01-02T15:04:05.000Z", startDate)
-	// endTime, _ := time.Parse("2006-01-02T15:04:05.000Z", endDate)
-
-	startDate := startDate(ctx)
-	endDate := endDate(ctx)
-
-	fmt.Println("N", N, "startTime", startDate, "endTime", endDate)
-
-	db := database.Db
-
-	//本天，本周，本月
-	var data []TopStatistics
-	sql := `
-	select 
-		max(id) as id,count(name) as count, name, ku_id, steam_id, role, action_desc, created_at
-	from player_logs
-	where created_at between ? and ? and action like '[JoinAnnouncement]'
-	group by name order by count(id) DESC limit ?
-	`
-	db.Raw(sql, startDate, endDate, N).Scan(&data)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: data,
-	})
+	s.top(ctx, s.service.TopUserActiveTimes)
 }
 
 func (s *StatisticsHandler) TopUserLoginimes(ctx *gin.Context) {
-	N := ctx.Query("N")
-	startDate := startDate(ctx)
-	endDate := endDate(ctx)
-
-	fmt.Println("N", N, "startDate", startDate, "endDate", endDate)
-
-	db := database.Db
-
-	//本天，本周，本月
-	var data []TopStatistics
-	sql := `
-	select 
-		max(p.id) as id,count(p.name) as count, p.name, c.ku_id, c.steam_id, role, action_desc, p.created_at
-	from player_logs p
-	left join connects c on p.name = c.name
-	where p.created_at between ? and ? and p.action like '[JoinAnnouncement]' 
-	group by p.name order by count(p.id) DESC limit ?
-	`
-	db.Raw(sql, startDate, endDate, N).Scan(&data)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: data,
-	})
+	s.top(ctx, s.service.TopUserLoginTimes)
 }
 
 func (s *StatisticsHandler) TopDeaths(ctx *gin.Context) {
+	s.top(ctx, s.service.TopDeaths)
+}
 
-	N := ctx.Query("N")
-	startDate := startDate(ctx)
-	endDate := endDate(ctx)
-
-	fmt.Println("N", N, "startDate", startDate, "endDate", endDate)
-
-	db := database.Db
-
-	//本天，本周，本月
-	var data []TopStatistics
-	sql := `
-	select 
-		max(id) as id, count(id) as count, name, ku_id, steam_id, role, action_desc, created_at
-	from player_logs
-	where created_at between ? and ? and action like '[DeathAnnouncement]'
-	group by name order by count(id) DESC limit ?
-	`
-	db.Raw(sql, startDate, endDate, N).Scan(&data)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: data,
-	})
+func (s *StatisticsHandler) top(ctx *gin.Context, query func(time.Time, time.Time, int) ([]statistics.TopStatistics, error)) {
+	start, err := parseStatDate(ctx, "startDate")
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
+	}
+	end, err := parseStatDate(ctx, "endDate")
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
+	}
+	limit, err := parseStatLimit(ctx)
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "N 必须为整数"})
+		return
+	}
+	data, err := query(start, end, limit)
+	if err != nil {
+		s.fail(ctx, "查询统计失败", err)
+		return
+	}
+	response.OkWithData(data, ctx)
 }
 
 func (s *StatisticsHandler) CountRoleRate(ctx *gin.Context) {
-	startDate := startDate(ctx)
-	endDate := endDate(ctx)
-
-	db := database.Db
-
-	//本天，本周，本月
-	var data []RoleRateStatistics
-	sql := `
-	select 
-		role as role, count(distinct name) as count
-	from player_logs
-	where role != '' and created_at between ? and ?
-	group by role
-	`
-	db.Raw(sql, startDate, endDate).Scan(&data)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: data,
-	})
-}
-
-func startDate(ctx *gin.Context) time.Time {
-	var date time.Time
-	if t, isExist := ctx.GetQuery("startDate"); isExist {
-		date, _ = time.Parse("2006-01-02T15:04:05.000Z", t)
+	start, err := parseStatDate(ctx, "startDate")
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
 	}
-	return date
-}
-
-func endDate(ctx *gin.Context) time.Time {
-	var date time.Time
-	if t, isExist := ctx.GetQuery("endDate"); isExist {
-		date, _ = time.Parse("2006-01-02T15:04:05.000Z", t)
+	end, err := parseStatDate(ctx, "endDate")
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
 	}
-	return date
+	data, err := s.service.CountRoleRate(start, end)
+	if err != nil {
+		s.fail(ctx, "查询统计失败", err)
+		return
+	}
+	response.OkWithData(data, ctx)
 }
 
 func (s *StatisticsHandler) LastThNRegenerate(ctx *gin.Context) {
-
-	N := ctx.Query("N")
-	db := database.Db
-
-	//本天，本周，本月
-	var data []model.Regenerate
-	sql := `
-	select * from regenerates order by created_at DESC limit ?
-	`
-	db.Raw(sql, N).Scan(&data)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: data,
-	})
+	limit, err := parseStatLimit(ctx)
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "N 必须为整数"})
+		return
+	}
+	data, err := s.service.LastRegenerate(limit)
+	if err != nil {
+		s.fail(ctx, "查询统计失败", err)
+		return
+	}
+	response.OkWithData(data, ctx)
 }

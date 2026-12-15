@@ -6,9 +6,9 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io/ioutil"
 	"os"
 	"regexp"
+	"sync"
 )
 
 // Color 定义一个RGB颜色
@@ -19,6 +19,7 @@ type Color struct {
 
 // DSTMapGenerator 存储地图生成器的状态
 type DSTMapGenerator struct {
+	mu           sync.Mutex
 	tileColors   map[int]Color
 	entityColors map[string]color.Color
 }
@@ -124,7 +125,7 @@ func NewDSTMapGenerator() *DSTMapGenerator {
 
 // ReadSaveFile 读取存档文件
 func (g *DSTMapGenerator) ReadSaveFile(filePath string) (string, error) {
-	content, err := ioutil.ReadFile(filePath)
+	content, err := os.ReadFile(filePath)
 	if err != nil {
 		return "", fmt.Errorf("读取文件失败: %v", err)
 	}
@@ -263,6 +264,15 @@ func (g *DSTMapGenerator) CreateMapImage(tileIds []int, width, height, scale int
 
 // GenerateMap 生成完整的地图
 func (g *DSTMapGenerator) GenerateMap(saveFilePath, outputPath string, width, height int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	const maxMapPixels = 64 * 1024 * 1024
+	if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+		return fmt.Errorf("地图尺寸无效: %dx%d", width, height)
+	}
+	if int64(width)*16*int64(height)*16 > maxMapPixels {
+		return fmt.Errorf("地图尺寸过大: %dx%d", width, height)
+	}
 	// 读取并解码地图数据
 	tilesBase64, err := g.ReadSaveFile(saveFilePath)
 	if err != nil {
@@ -273,9 +283,6 @@ func (g *DSTMapGenerator) GenerateMap(saveFilePath, outputPath string, width, he
 	if err != nil {
 		return err
 	}
-
-	// 确保生成的图像为指定的宽度和高度
-	fmt.Printf("生成的地图尺寸: %dx%d\n", width, height)
 
 	// 创建地图图像
 	img := g.CreateMapImage(tileIds, width, height, 16)
@@ -291,14 +298,13 @@ func (g *DSTMapGenerator) GenerateMap(saveFilePath, outputPath string, width, he
 		return fmt.Errorf("保存图像失败: %v", err)
 	}
 
-	fmt.Printf("地图已保存到: %s\n", outputPath)
 	return nil
 }
 
 // ExtractDimensions 从文件中读取并提取 height 和 width
 func ExtractDimensions(filePath string) (int, int, error) {
 	// 读取文件内容
-	data, err := ioutil.ReadFile(filePath)
+	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -329,25 +335,4 @@ func ExtractDimensions(filePath string) (int, int, error) {
 	}
 
 	return height, width, nil
-}
-
-// WalrusHut_Plains
-func main() {
-	filePath := "save/session/50D0753A78BF681E/0000000004"
-	height, width, err := ExtractDimensions(filePath)
-	if err != nil {
-		fmt.Println("Error:", err)
-		return
-	}
-	generator := NewDSTMapGenerator()
-	err = generator.GenerateMap(
-		filePath,
-		"dst_map.png",
-		height, // 指定宽度
-		width,  // 指定高度
-	)
-	if err != nil {
-		fmt.Printf("生成地图时出错: %v\n", err)
-		os.Exit(1)
-	}
 }

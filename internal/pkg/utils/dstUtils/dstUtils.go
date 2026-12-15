@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/dstConfig"
-	"io/ioutil"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -77,26 +77,20 @@ func GetModSetup2(dstConfig dstConfig.DstConfig) string {
 	return filepath.Join(dstConfig.Force_install_dir, "mods", "dedicated_server_mods_setup.lua")
 }
 
-func ParseTemplate(templatePath string, data interface{}) string {
-
-	// 读取文件内容
-	content, err := ioutil.ReadFile(templatePath)
+func ParseTemplate(templatePath string, data interface{}) (string, error) {
+	content, err := os.ReadFile(templatePath)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
-	// 创建模板对象
 	tmpl, err := textTemplate.New("myTemplate").Parse(string(content))
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
-	// 执行模板并保存结果到字符串
 	buf := new(bytes.Buffer)
-	err = tmpl.Execute(buf, data)
-	if err != nil {
-		panic(err)
+	if err := tmpl.Execute(buf, data); err != nil {
+		return "", err
 	}
-	return buf.String()
-
+	return buf.String(), nil
 }

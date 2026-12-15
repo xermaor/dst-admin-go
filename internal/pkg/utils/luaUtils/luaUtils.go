@@ -1,12 +1,16 @@
 package luaUtils
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"log"
 	"reflect"
+	"time"
 
 	lua "github.com/yuin/gopher-lua"
 )
+
+const MaxScriptSize = 2 << 20 // 2 MiB
 
 type Clock struct {
 	TotalTimeInPhase     int     `lua:"totaltimeinphase"`
@@ -54,180 +58,235 @@ type Data struct {
 	Seasons Seasons `lua:"seasons"`
 }
 
+// NewSandboxedState creates a Lua state that does not load os/io/package/debug
+// libraries and removes code-loading helpers from the base library. The state
+// is bounded by timeout and stack size, so untrusted modinfo.lua or save meta
+// scripts cannot execute host commands or loop forever.
+func NewSandboxedState(timeout time.Duration) (*lua.LState, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	L := lua.NewState(lua.Options{
+		SkipOpenLibs:  true,
+		CallStackSize: 120,
+		RegistrySize:  1024 * 20,
+	})
+	libs := []struct {
+		name string
+		fn   lua.LGFunction
+	}{
+		{name: "base", fn: lua.OpenBase},
+		{name: "table", fn: lua.OpenTable},
+		{name: "string", fn: lua.OpenString},
+		{name: "math", fn: lua.OpenMath},
+	}
+	for _, lib := range libs {
+		L.Push(L.NewFunction(lib.fn))
+		L.Push(lua.LString(lib.name))
+		L.Call(1, 0)
+	}
+	for _, name := range []string{"dofile", "loadfile", "load", "loadstring", "require", "collectgarbage", "print", "module"} {
+		L.SetGlobal(name, lua.LNil)
+	}
+	L.SetContext(ctx)
+	return L, cancel
+}
+
+func checkScriptSize(script string) error {
+	if len(script) > MaxScriptSize {
+		return errors.New("Lua 脚本超过大小限制")
+	}
+	return nil
+}
+
 func mapTableToStruct(table *lua.LTable, v reflect.Value) error {
 	t := v.Type()
-	for i := 0; i < t.NumField(); i++ {
+	for i := range t.NumField() {
 		fieldType := t.Field(i)
 		tag := fieldType.Tag.Get("lua")
 		if tag == "" {
 			continue
 		}
-
+		if !v.Field(i).CanSet() {
+			continue
+		}
 		value := table.RawGetString(tag)
 		if value == lua.LNil {
 			continue
 		}
-
 		fieldValue := v.Field(i)
 		switch fieldValue.Kind() {
 		case reflect.Struct:
-			if err := mapTableToStruct(value.(*lua.LTable), fieldValue); err != nil {
+			sub, ok := value.(*lua.LTable)
+			if !ok {
+				return fmt.Errorf("字段 %s 需要 Lua table", tag)
+			}
+			if err := mapTableToStruct(sub, fieldValue); err != nil {
 				return err
 			}
-		case reflect.Map:
-			mapType := fieldValue.Type()
-			keyType := mapType.Key()
-			valueType := mapType.Elem()
-			mapValue := reflect.MakeMap(mapType)
-
-			tableValue, ok := value.(*lua.LTable)
-			if !ok {
-				return fmt.Errorf("expected lua.LTable, got %T", value)
-			}
-
-			tableValue.ForEach(func(key, value lua.LValue) {
-				mapKey := reflect.New(keyType).Elem()
-				err := luaValueToValue(key, mapKey)
-				if err != nil {
-					return
-				}
-
-				mapValue := reflect.New(valueType).Elem()
-				err = luaValueToValue(value, mapValue)
-				if err != nil {
-					return
-				}
-
-				mapValue.Set(mapValue)
-			})
-
-			fieldValue.Set(mapValue)
 		default:
 			if err := luaValueToValue(value, fieldValue); err != nil {
 				return err
 			}
 		}
 	}
-
 	return nil
 }
 
 func luaValueToValue(lv lua.LValue, v reflect.Value) error {
+	if v.Kind() == reflect.Interface {
+		value, ok := luaToAny(lv)
+		if !ok {
+			return fmt.Errorf("不支持的 Lua 值类型: %s", lv.Type().String())
+		}
+		if value == nil {
+			v.Set(reflect.Zero(v.Type()))
+		} else {
+			v.Set(reflect.ValueOf(value))
+		}
+		return nil
+	}
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		if lv.Type() != lua.LTNumber {
-			return fmt.Errorf("expected lua.LNumber, got %T", lv)
+			return fmt.Errorf("需要数字，实际为 %s", lv.Type().String())
 		}
 		v.SetInt(int64(lv.(lua.LNumber)))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		if lv.Type() != lua.LTNumber {
-			return fmt.Errorf("expected lua.LNumber, got %T", lv)
+			return fmt.Errorf("需要数字，实际为 %s", lv.Type().String())
 		}
 		v.SetUint(uint64(lv.(lua.LNumber)))
 	case reflect.Float32, reflect.Float64:
 		if lv.Type() != lua.LTNumber {
-			return fmt.Errorf("expected lua.LNumber, got %T", lv)
+			return fmt.Errorf("需要数字，实际为 %s", lv.Type().String())
 		}
 		v.SetFloat(float64(lv.(lua.LNumber)))
 	case reflect.Bool:
 		if lv.Type() != lua.LTBool {
-			return fmt.Errorf("expected lua.LBool, got %T", lv)
+			return fmt.Errorf("需要布尔值，实际为 %s", lv.Type().String())
 		}
 		v.SetBool(bool(lv.(lua.LBool)))
 	case reflect.String:
 		if lv.Type() != lua.LTString {
-			return fmt.Errorf("expected lua.LString, got %T", lv)
+			return fmt.Errorf("需要字符串，实际为 %s", lv.Type().String())
 		}
 		v.SetString(string(lv.(lua.LString)))
 	case reflect.Map:
 		if lv.Type() != lua.LTTable {
-			return fmt.Errorf("expected lua.LTable, got %T", lv)
+			return fmt.Errorf("需要 Lua table，实际为 %s", lv.Type().String())
 		}
-
-		mapType := v.Type()
-		keyType := mapType.Key()
-		valueType := mapType.Elem()
-		mapValue := reflect.MakeMap(mapType)
-
 		table := lv.(*lua.LTable)
+		mapType := v.Type()
+		if v.IsNil() {
+			v.Set(reflect.MakeMap(mapType))
+		}
+		var firstErr error
 		table.ForEach(func(key, value lua.LValue) {
-			mapKey := reflect.New(keyType).Elem()
-			err := luaValueToValue(key, mapKey)
-			if err != nil {
+			if firstErr != nil {
 				return
 			}
-
-			mapValue := reflect.New(valueType).Elem()
-			err = luaValueToValue(value, mapValue)
-			if err != nil {
+			mapKey := reflect.New(mapType.Key()).Elem()
+			if err := luaValueToValue(key, mapKey); err != nil {
+				firstErr = err
 				return
 			}
-
-			mapValue.Set(mapValue)
+			mapValue := reflect.New(mapType.Elem()).Elem()
+			if err := luaValueToValue(value, mapValue); err != nil {
+				firstErr = err
+				return
+			}
+			v.SetMapIndex(mapKey, mapValue)
 		})
-
-		v.Set(mapValue)
+		return firstErr
 	default:
-		return fmt.Errorf("unsupported kind: %v", v.Kind())
+		return fmt.Errorf("不支持的字段类型: %v", v.Kind())
 	}
-
 	return nil
 }
 
-func mapTableToMap(table *lua.LTable, m map[string]interface{}) {
-	table.ForEach(func(key, value lua.LValue) {
-		keyStr := key.String()
+func luaToAny(lv lua.LValue) (interface{}, bool) {
+	switch lv.Type() {
+	case lua.LTNil:
+		return nil, true
+	case lua.LTBool:
+		return bool(lv.(lua.LBool)), true
+	case lua.LTNumber:
+		return float64(lv.(lua.LNumber)), true
+	case lua.LTString:
+		return string(lv.(lua.LString)), true
+	case lua.LTTable:
+		return luaTableToMap(lv.(*lua.LTable)), true
+	default:
+		return nil, false
+	}
+}
 
-		switch value.Type() {
-		case lua.LTTable:
-			nestedTable := value.(*lua.LTable)
-			nestedMap := map[string]interface{}{}
-			mapTableToMap(nestedTable, nestedMap)
-			m[keyStr] = nestedMap
-		case lua.LTNumber:
-			m[keyStr] = float64(value.(lua.LNumber))
-		case lua.LTString:
-			m[keyStr] = string(value.(lua.LString))
-		case lua.LTBool:
-			m[keyStr] = bool(value.(lua.LBool))
-		default:
-			m[keyStr] = nil
-		}
+func luaTableToMap(table *lua.LTable) map[string]interface{} {
+	m := make(map[string]interface{})
+	table.ForEach(func(key, value lua.LValue) {
+		m[key.String()] = luaTableToMapValue(value)
 	})
+	return m
+}
+
+func luaTableToMapValue(value lua.LValue) interface{} {
+	switch value.Type() {
+	case lua.LTTable:
+		return luaTableToMap(value.(*lua.LTable))
+	case lua.LTNumber:
+		return float64(value.(lua.LNumber))
+	case lua.LTString:
+		return string(value.(lua.LString))
+	case lua.LTBool:
+		return bool(value.(lua.LBool))
+	case lua.LTNil:
+		return nil
+	default:
+		return value.String()
+	}
 }
 
 func LuaTable2Map(script string) (map[string]interface{}, error) {
-	L := lua.NewState()
+	if err := checkScriptSize(script); err != nil {
+		return nil, err
+	}
+	L, cancel := NewSandboxedState(2 * time.Second)
+	defer cancel()
 	defer L.Close()
 
-	err := L.DoString(script)
-	if err != nil {
-		return map[string]interface{}{}, err
+	if err := L.DoString(script); err != nil {
+		return nil, err
 	}
-	table := L.Get(-1)
+	value := L.Get(-1)
 	L.Pop(1)
-	data := map[string]interface{}{}
-	mapTableToMap(table.(*lua.LTable), data)
-	return data, nil
+	table, ok := value.(*lua.LTable)
+	if !ok {
+		return nil, errors.New("Lua 脚本返回值不是 table")
+	}
+	return luaTableToMap(table), nil
 }
 
 func LuaTable2Struct(script string, v reflect.Value) error {
-	L := lua.NewState()
+	if err := checkScriptSize(script); err != nil {
+		return err
+	}
+	if !v.IsValid() || v.Kind() != reflect.Ptr || v.IsNil() {
+		return errors.New("目标必须是非空结构体指针")
+	}
+	L, cancel := NewSandboxedState(2 * time.Second)
+	defer cancel()
 	defer L.Close()
 
-	err := L.DoString(script)
-	if err != nil {
-		log.Println(err)
+	if err := L.DoString(script); err != nil {
 		return err
 	}
-
-	table := L.Get(-1)
+	value := L.Get(-1)
 	L.Pop(1)
-
-	err = mapTableToStruct(table.(*lua.LTable), v)
-	if err != nil {
-		log.Println(err)
-		return err
+	table, ok := value.(*lua.LTable)
+	if !ok {
+		return errors.New("Lua 脚本返回值不是 table")
 	}
-	return nil
+	return mapTableToStruct(table, v.Elem())
 }

@@ -4,7 +4,6 @@ import (
 	"dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
 	"dst-admin-go/internal/service/gameConfig"
-	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -23,8 +22,6 @@ func NewGameConfigHandler(gameConfig *gameConfig.GameConfig) *GameConfigHandler 
 func (p *GameConfigHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/game/8level/clusterIni", p.GetClusterIni)
 	router.POST("/api/game/8level/clusterIni", p.SaveClusterIni)
-	router.GET("/api/game/8level/adminilist", p.GetAdminList)
-	router.POST("/api/game/8level/adminilist", p.SaveAdminList)
 	router.GET("/api/game/8level/adminlist", p.GetAdminList)
 	router.POST("/api/game/8level/adminlist", p.SaveAdminList)
 	router.GET("/api/game/8level/blacklist", p.GetBlackList)
@@ -328,8 +325,10 @@ func (p *GameConfigHandler) SaveConfig(ctx *gin.Context) {
 		})
 		return
 	}
-	log.Println(config)
-	p.gameConfig.SaveConfig(clusterName, config)
+	if err := p.gameConfig.SaveConfig(clusterName, config); err != nil {
+		response.FailWithMessage("保存房间配置失败: "+err.Error(), ctx)
+		return
+	}
 
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,

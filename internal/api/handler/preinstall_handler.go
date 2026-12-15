@@ -4,10 +4,10 @@ import (
 	"dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
+	"dst-admin-go/internal/pkg/validate"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/backup"
 	"dst-admin-go/internal/service/game"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,7 +31,7 @@ func NewPreinstallHandler(archiveResolver *archive.PathResolver, backupService *
 }
 
 func (h *PreinstallHandler) RegisterRoute(router *gin.RouterGroup) {
-	router.GET("/api/game/preinstall", h.UsePreinstall)
+	router.POST("/api/game/preinstall", h.UsePreinstall)
 }
 
 // UsePreinstall 使用世界模板替换当前集群存档
@@ -42,28 +42,36 @@ func (h *PreinstallHandler) RegisterRoute(router *gin.RouterGroup) {
 // @Produce json
 // @Param name query string false "模板名称，对应 static/preinstall 下的目录名" default(default)
 // @Success 200 {object} response.Response
-// @Router /api/game/preinstall [get]
+// @Router /api/game/preinstall [post]
 func (h *PreinstallHandler) UsePreinstall(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	name := strings.TrimSpace(ctx.DefaultQuery("name", "default"))
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+	if !validate.SafeName(name) {
 		response.FailWithMessage("无效的模板名称", ctx)
 		return
 	}
 
-	presetPath := filepath.Join("static", "preinstall", name)
+	presetPath, err := validate.SafeJoin(filepath.Join("static", "preinstall"), name)
+	if err != nil {
+		response.FailWithMessage("无效的模板名称", ctx)
+		return
+	}
 	if !fileUtils.Exists(presetPath) {
 		response.FailWithMessage("模板不存在: "+presetPath, ctx)
 		return
 	}
 
 	if err := h.gameProcess.StopAll(clusterName); err != nil {
-		log.Println("stop game before preinstall failed:", err)
+		response.FailWithMessage("停止世界失败，未替换存档: "+err.Error(), ctx)
+		return
 	}
 
 	clusterPath := h.archive.ClusterPath(clusterName)
 	if fileUtils.Exists(clusterPath) {
-		h.backupService.CreateBackup(clusterName, "")
+		if err := h.backupService.CreateBackup(clusterName, ""); err != nil {
+			response.FailWithMessage("备份当前存档失败，未替换存档: "+err.Error(), ctx)
+			return
+		}
 	}
 
 	parentDir := filepath.Dir(clusterPath)

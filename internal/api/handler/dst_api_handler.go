@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -44,6 +45,8 @@ func NewDstHomeServerParam() *DstHomeServerParam {
 
 type DstApiHandler struct {
 }
+
+var dstProxyClient = &http.Client{Timeout: 15 * time.Second}
 
 func NewDstApiHandler() *DstApiHandler {
 	return &DstApiHandler{}
@@ -122,8 +125,13 @@ func (h *DstApiHandler) GetDstHomeServerList(c *gin.Context) {
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Content-Type", "application/json")
 
-	response, err := (&http.Client{}).Do(req)
-	if err != nil || response.StatusCode != http.StatusOK {
+	response, err := dstProxyClient.Do(req)
+	if err != nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
@@ -133,10 +141,8 @@ func (h *DstApiHandler) GetDstHomeServerList(c *gin.Context) {
 	contentType := response.Header.Get("Content-Type")
 
 	extraHeaders := map[string]string{
-		//"Content-Disposition": `attachment; filename="gopher.png"`,
 		"X-Requested-With": "XMLHttpRequest",
 	}
-
 	c.DataFromReader(http.StatusOK, contentLength, contentType, reader, extraHeaders)
 }
 
@@ -162,8 +168,13 @@ func (h *DstApiHandler) GetDstHomeDetailList(c *gin.Context) {
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Content-Type", "application/json")
 
-	response, err := (&http.Client{}).Do(req)
-	if err != nil || response.StatusCode != http.StatusOK {
+	response, err := dstProxyClient.Do(req)
+	if err != nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
@@ -173,10 +184,8 @@ func (h *DstApiHandler) GetDstHomeDetailList(c *gin.Context) {
 	contentType := response.Header.Get("Content-Type")
 
 	extraHeaders := map[string]string{
-		//"Content-Disposition": `attachment; filename="gopher.png"`,
 		"X-Requested-With": "XMLHttpRequest",
 	}
-
 	c.DataFromReader(http.StatusOK, contentLength, contentType, reader, extraHeaders)
 }
 
@@ -208,8 +217,13 @@ func (h *DstApiHandler) GetDstHomeServerList2(ctx *gin.Context) {
 	// 比如说设置个token
 	req.Header.Set("Content-Type", "application/json")
 
-	response, err := (&http.Client{}).Do(req)
-	if err != nil || response.StatusCode != http.StatusOK {
+	response, err := dstProxyClient.Do(req)
+	if err != nil {
+		ctx.Status(http.StatusServiceUnavailable)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
 		ctx.Status(http.StatusServiceUnavailable)
 		return
 	}
@@ -218,24 +232,26 @@ func (h *DstApiHandler) GetDstHomeServerList2(ctx *gin.Context) {
 	contentLength := response.ContentLength
 	contentType := response.Header.Get("Content-Type")
 
-	extraHeaders := map[string]string{
-		//"Content-Disposition": `attachment; filename="gopher.png"`,
-		//"X-Requested-With": "XMLHttpRequest",
-	}
+	extraHeaders := map[string]string{}
 	ctx.DataFromReader(http.StatusOK, contentLength, contentType, reader, extraHeaders)
 
 }
 
 func (h *DstApiHandler) GetDstHomeDetailList2(ctx *gin.Context) {
 
-	originalURL := "https://api.dstserverlist.top/api/details/" + ctx.Query("rowId")
+	originalURL := "https://api.dstserverlist.top/api/details/" + url.PathEscape(ctx.Query("rowId"))
 
 	req, _ := http.NewRequest("POST", originalURL, nil)
 	// 比如说设置个token
 	req.Header.Set("Content-Type", "application/json")
 
-	response, err := (&http.Client{}).Do(req)
-	if err != nil || response.StatusCode != http.StatusOK {
+	response, err := dstProxyClient.Do(req)
+	if err != nil {
+		ctx.Status(http.StatusServiceUnavailable)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
 		ctx.Status(http.StatusServiceUnavailable)
 		return
 	}
@@ -244,10 +260,7 @@ func (h *DstApiHandler) GetDstHomeDetailList2(ctx *gin.Context) {
 	contentLength := response.ContentLength
 	contentType := response.Header.Get("Content-Type")
 
-	extraHeaders := map[string]string{
-		//"Content-Disposition": `attachment; filename="gopher.png"`,
-		//"X-Requested-With": "XMLHttpRequest",
-	}
+	extraHeaders := map[string]string{}
 	ctx.DataFromReader(http.StatusOK, contentLength, contentType, reader, extraHeaders)
 
 }
@@ -282,7 +295,9 @@ func (h *DstApiHandler) GiteeProxy(c *gin.Context) {
 	for key, values := range c.Request.Header {
 		for _, value := range values {
 			// 排除 Host 头，避免影响转发
-			if key == "Host" || key == "Referer" {
+			if strings.EqualFold(key, "Host") || strings.EqualFold(key, "Referer") ||
+				strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "Cookie") ||
+				strings.EqualFold(key, "Proxy-Authorization") {
 				continue
 			}
 			req.Header.Add(key, value)

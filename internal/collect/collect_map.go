@@ -1,30 +1,33 @@
 package collect
 
 import (
-	"dst-admin-go/internal/service/archive"
 	"sync"
+
+	"gorm.io/gorm"
 )
 
-var CollectorMap *CollectMap
-
+// CollectMap manages collectors keyed by cluster name. It is provided as a
+// helper for multi-cluster deployments and holds no package-level state.
 type CollectMap struct {
+	db      *gorm.DB
 	cache   sync.Map
-	archive *archive.PathResolver
+	mu      sync.Mutex
+	rootCtx map[string]func()
 }
 
-func NewCollectMap() *CollectMap {
-	return &CollectMap{
-		cache: sync.Map{},
-	}
+func NewCollectMap(db *gorm.DB) *CollectMap {
+	return &CollectMap{db: db, rootCtx: make(map[string]func())}
 }
 
-func (cm *CollectMap) AddNewCollect(clusterName string, baseLogPath string) {
-	_, ok := cm.cache.Load(clusterName)
-	if !ok {
-		collect := NewCollect(baseLogPath, clusterName)
-		collect.StartCollect()
-		cm.cache.Store(clusterName, collect)
+func (cm *CollectMap) AddNewCollect(clusterName, baseLogPath string) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if _, ok := cm.cache.Load(clusterName); ok {
+		return
 	}
+	collect := NewCollect(cm.db, baseLogPath, clusterName)
+	collect.Start(nil)
+	cm.cache.Store(clusterName, collect)
 }
 
 func (cm *CollectMap) RemoveCollect(clusterName string) {

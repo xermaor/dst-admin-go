@@ -15,12 +15,14 @@ import (
 type DstConfigHandler struct {
 	dstConfig dstConfig.Config
 	archive   *archive.PathResolver
+	collector *collect.Collect
 }
 
-func NewDstConfigHandler(dstConfig dstConfig.Config, archive *archive.PathResolver) *DstConfigHandler {
+func NewDstConfigHandler(dstConfig dstConfig.Config, archive *archive.PathResolver, collector *collect.Collect) *DstConfigHandler {
 	return &DstConfigHandler{
 		dstConfig: dstConfig,
 		archive:   archive,
+		collector: collector,
 	}
 }
 
@@ -87,7 +89,9 @@ func (h *DstConfigHandler) SaveDstConfig(ctx *gin.Context) {
 		return
 	}
 	clusterPath := h.archive.ClusterPath(config.Cluster)
-	collect.Collector.ReCollect(clusterPath, config.Cluster)
+	if h.collector != nil {
+		h.collector.ReCollect(clusterPath, config.Cluster)
+	}
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,
 		Msg:  "DstConfig saved successfully",

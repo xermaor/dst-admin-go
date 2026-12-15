@@ -1,37 +1,10 @@
 package api
 
 import (
-	"dst-admin-go/internal/api/handler"
-	"dst-admin-go/internal/collect"
 	"dst-admin-go/internal/config"
-	"dst-admin-go/internal/middleware"
-	"dst-admin-go/internal/service/archive"
-	"dst-admin-go/internal/service/autoCheck"
-	"dst-admin-go/internal/service/backup"
-	"dst-admin-go/internal/service/dstConfig"
-	"dst-admin-go/internal/service/dstMap"
-	"dst-admin-go/internal/service/flpatch"
-	"dst-admin-go/internal/service/game"
-	"dst-admin-go/internal/service/gameArchive"
-	"dst-admin-go/internal/service/gameConfig"
-	"dst-admin-go/internal/service/level"
-	"dst-admin-go/internal/service/levelConfig"
-	"dst-admin-go/internal/service/login"
-	"dst-admin-go/internal/service/mod"
-	"dst-admin-go/internal/service/moddownload"
-	"dst-admin-go/internal/service/player"
-	"dst-admin-go/internal/service/schedule"
-	"dst-admin-go/internal/service/update"
-	"dst-admin-go/internal/service/webLink"
 	"net/http"
-	"time"
 
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/memstore"
 	"github.com/gin-gonic/gin"
-	swaggerFiles "github.com/swaggo/files"
-	"github.com/swaggo/gin-swagger"
-
 	"gorm.io/gorm"
 )
 
@@ -50,146 +23,29 @@ func (w noStoreWriter) WriteHeader(status int) {
 
 func (w noStoreWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// NewRoute returns the configured Gin engine without starting background
+// services. Use NewApp + Start for the full server lifecycle.
 func NewRoute(cfg *config.Config, db *gorm.DB) *gin.Engine {
-	app := gin.New()
-	app.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{versionPath}}), gin.Recovery())
-	app.Use(func(ctx *gin.Context) {
-		if ctx.FullPath() == "/assets/*filepath" {
-			return
-		}
-		if ctx.Request.Method == http.MethodGet || ctx.Request.Method == http.MethodHead {
-			ctx.Writer = noStoreWriter{ctx.Writer}
-			ctx.Header("Cache-Control", "no-store")
-		}
-	})
-	store := memstore.NewStore([]byte("secret"))
-	store.Options(sessions.Options{
-		Path:     "/",
-		MaxAge:   int(60 * 24 * 7 * time.Minute.Seconds()),
-		HttpOnly: true,
-	})
-	app.Use(sessions.Sessions("token", store))
-	app.Use(middleware.Recover)
-
-	app.GET(versionPath, func(ctx *gin.Context) {
-		ctx.Header("Cache-Control", "no-store")
-		ctx.JSON(200, gin.H{"version": panelVersion})
-	})
-	app.GET("/hello", func(ctx *gin.Context) {
-		ctx.String(200, "Hello! Dont starve together")
-	})
-	// Swagger UI
-	app.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
-	RegisterStaticFile(app)
-	Register(cfg, db, app.Group(""))
-	return app
-}
-
-func initCollectors(archive *archive.PathResolver, dstConfigService dstConfig.Config) {
-	getDstConfig, err := dstConfigService.GetDstConfig("MyDediServer")
-	if err != nil {
-		return
-	}
-	clusterName := getDstConfig.Cluster
-	newCollect := collect.NewCollect(archive.ClusterPath(clusterName), clusterName)
-	collect.Collector = newCollect
-	collect.Collector.StartCollect()
+	return NewApp(cfg, db).Engine
 }
 
 func RegisterStaticFile(app *gin.Engine) {
-
 	defer func() {
 		if r := recover(); r != nil {
 		}
 	}()
-	app.LoadHTMLGlob("dist/index.html") // 添加入口index.html
-	//r.LoadHTMLFiles("dist//*") // 添加资源路径
+	app.LoadHTMLGlob("dist/index.html")
 	assets := app.Group("/assets", func(ctx *gin.Context) {
 		ctx.Header("Cache-Control", "public, max-age=30672000")
 	})
 	assets.Static("", "./dist/assets")
 	app.Static("/misc", "./dist/misc")
-	app.Static("/static/js", "./dist/static/js")                         // 添加资源路径
-	app.Static("/static/css", "./dist/static/css")                       // 添加资源路径
-	app.Static("/static/img", "./dist/static/img")                       // 添加资源路径
-	app.Static("/static/fonts", "./dist/static/fonts")                   // 添加资源路径
-	app.Static("/static/media", "./dist/static/media")                   // 添加资源路径
-	app.StaticFile("/favicon.ico", "./dist/favicon.ico")                 // 添加资源路径
-	app.StaticFile("/asset-manifest.json", "./dist/asset-manifest.json") // 添加资源路径
+	app.Static("/static/js", "./dist/static/js")
+	app.Static("/static/css", "./dist/static/css")
+	app.Static("/static/img", "./dist/static/img")
+	app.Static("/static/fonts", "./dist/static/fonts")
+	app.Static("/static/media", "./dist/static/media")
+	app.StaticFile("/favicon.ico", "./dist/favicon.ico")
+	app.StaticFile("/asset-manifest.json", "./dist/asset-manifest.json")
 	app.StaticFile("/", "./dist/index.html")
-}
-
-func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
-
-	// service
-	dstConfigService := dstConfig.NewDstConfig(db)
-	modDownloadService := moddownload.NewService(dstConfigService, cfg.DataDir)
-	updateService := update.NewUpdateService(dstConfigService, modDownloadService)
-	resolverService, _ := archive.NewPathResolver(dstConfigService)
-	loginService := login.NewLoginService(cfg)
-	levelConfigUtils := levelConfig.NewLevelConfigUtils(resolverService)
-	patchService := flpatch.NewService(dstConfigService)
-	gameProcess := game.NewGame(dstConfigService, levelConfigUtils, patchService, modDownloadService)
-
-	gameConfigService := gameConfig.NewGameConfig(resolverService, levelConfigUtils)
-	backupService := backup.NewBackupService(resolverService, dstConfigService, gameProcess)
-	levelService := level.NewLevelService(gameProcess, dstConfigService, resolverService, levelConfigUtils)
-	playerService := player.NewPlayerService(resolverService)
-	gameArchiveService := gameArchive.NewGameArchive(gameConfigService, levelService, resolverService, patchService)
-	modService := mod.NewModService(db, dstConfigService, resolverService)
-	scheduleService := schedule.NewScheduleService(db, gameProcess, backupService, updateService, dstConfigService)
-	autoCheckService := autoCheck.NewService(db, levelService)
-	webLinkService := webLink.NewService(db)
-
-	dstMapGenerator := dstMap.NewDSTMapGenerator()
-
-	// init
-	initCollectors(resolverService, dstConfigService)
-
-	//  handler
-	updateHandler := handler.NewUpdateHandler(updateService)
-	gameHandler := handler.NewGameHandler(gameProcess, levelService, gameArchiveService, levelConfigUtils, resolverService)
-	gameConfigHandler := handler.NewGameConfigHandler(gameConfigService)
-	dstConfigHandler := handler.NewDstConfigHandler(dstConfigService, resolverService)
-	loginHandler := handler.NewLoginHandler(loginService)
-	backupHandler := handler.NewBackupHandler(backupService)
-	preinstallHandler := handler.NewPreinstallHandler(resolverService, backupService, gameProcess)
-	levelHandler := handler.NewLevelHandler(levelService)
-	playerHandler := handler.NewPlayerHandler(playerService, gameProcess)
-	levelLogHandler := handler.NewLevelLogHandler(resolverService)
-	kvHandler := handler.NewKvHandler(db)
-	dstApiHandler := handler.NewDstApiHandler()
-	dstMapHandler := handler.NewDstMapHandler(resolverService, dstMapGenerator)
-	playerLogHandler := handler.NewPlayerLogHandler()
-	statisticsHandler := handler.NewStatisticsHandler()
-	modHandler := handler.NewModHandler(modService, dstConfigService)
-	scheduleHandler := handler.NewScheduleHandler(scheduleService)
-
-	// 中间件
-	router.Use(middleware.Authentication(loginService))
-	router.Use(middleware.ClusterMiddleware(dstConfigService))
-
-	//  route
-	updateHandler.RegisterRoute(router)
-	handler.NewModDownloadHandler(modDownloadService).RegisterRoute(router)
-	gameHandler.RegisterRoute(router)
-	gameConfigHandler.RegisterRoute(router)
-	dstConfigHandler.RegisterRoute(router)
-	loginHandler.RegisterRoute(router)
-	backupHandler.RegisterRoute(router)
-	preinstallHandler.RegisterRoute(router)
-	levelHandler.RegisterRoute(router)
-	playerHandler.RegisterRoute(router)
-	levelLogHandler.RegisterRoute(router)
-	kvHandler.RegisterRoute(router)
-	dstApiHandler.RegisterRoute(router)
-	dstMapHandler.RegisterRoute(router)
-	playerLogHandler.RegisterRoute(router)
-	statisticsHandler.RegisterRoute(router)
-	modHandler.RegisterRoute(router)
-	scheduleHandler.RegisterRoute(router)
-	handler.NewFlPatchHandler(patchService).RegisterRoute(router)
-	handler.NewAutoCheckHandler(autoCheckService).RegisterRoute(router)
-	handler.NewWebLinkHandler(webLinkService).RegisterRoute(router)
-
 }

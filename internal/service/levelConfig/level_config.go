@@ -94,7 +94,11 @@ func (p *LevelConfigUtils) initLevel(levelFolderPath string, level *LevelInfo) {
 
 	fileUtils.WriterTXT(lPath, level.Leveldataoverride)
 	fileUtils.WriterTXT(mPath, level.Modoverrides)
-	serverBuf := dstUtils.ParseTemplate("./static/template/server.ini", level.ServerIni)
+	serverBuf, err := dstUtils.ParseTemplate("./static/template/server.ini", level.ServerIni)
+	if err != nil {
+		log.Println("解析 server.ini 模板失败:", err)
+		return
+	}
 	fileUtils.WriterTXT(sPath, serverBuf)
 }
 
@@ -169,19 +173,13 @@ func (p *LevelConfigUtils) GetLevelConfig(clusterName string) (*LevelConfig, err
 func (p *LevelConfigUtils) SaveLevelConfig(clusterName string, levelConfig *LevelConfig) error {
 	clusterBasePath := p.archive.ClusterPath(clusterName)
 	jsonPath := filepath.Join(clusterBasePath, "level.json")
-	fileUtils.CreateFileIfNotExists(jsonPath)
-	// 打开JSON文件
-	file, err := os.Open(jsonPath)
-	if err != nil {
-		log.Println("无法打开level.json文件:", err)
+	if err := os.MkdirAll(clusterBasePath, 0755); err != nil {
 		return err
 	}
-	defer file.Close()
-
 	bytes, err := json.Marshal(levelConfig)
 	if err != nil {
 		log.Println("json 解析错误")
+		return err
 	}
-	fileUtils.WriterTXT(jsonPath, string(bytes))
-	return err
+	return fileUtils.WriterTXT(jsonPath, string(bytes))
 }

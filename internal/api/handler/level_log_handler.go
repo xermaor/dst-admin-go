@@ -23,11 +23,15 @@ import (
 
 type LevelLogHandler struct {
 	archive *archive.PathResolver
+	cfg     *config.Config
+	reader  *FileLogReader
 }
 
-func NewLevelLogHandler(archive *archive.PathResolver) *LevelLogHandler {
+func NewLevelLogHandler(archive *archive.PathResolver, cfg *config.Config) *LevelLogHandler {
 	return &LevelLogHandler{
 		archive: archive,
+		cfg:     cfg,
+		reader:  NewFileLogReader(),
 	}
 }
 func (h *LevelLogHandler) RegisterRoute(router *gin.RouterGroup) {
@@ -38,12 +42,12 @@ func (h *LevelLogHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/game/dst-admin-go/log/download", h.DownloadPanelLog)
 }
 
-func panelLogPath() string {
+func (h *LevelLogHandler) panelLogPath() string {
 	if fileUtils.Exists("dst-admin-go.log") {
 		return "dst-admin-go.log"
 	}
-	if config.Cfg != nil && config.Cfg.DataDir != "" {
-		candidate := filepath.Join(config.Cfg.DataDir, "dst-admin-go.log")
+	if h.cfg != nil && h.cfg.DataDir != "" {
+		candidate := filepath.Join(h.cfg.DataDir, "dst-admin-go.log")
 		if fileUtils.Exists(candidate) {
 			return candidate
 		}
@@ -73,7 +77,7 @@ func (h *LevelLogHandler) GetPanelLog(ctx *gin.Context) {
 		lineCount = 5000
 	}
 
-	path := panelLogPath()
+	path := h.panelLogPath()
 	if !fileUtils.Exists(path) {
 		response.OkWithData([]string{}, ctx)
 		return
@@ -100,7 +104,7 @@ func (h *LevelLogHandler) GetPanelLog(ctx *gin.Context) {
 // @Success 200 {file} file "面板日志文件"
 // @Router /api/game/dst-admin-go/log/download [get]
 func (h *LevelLogHandler) DownloadPanelLog(ctx *gin.Context) {
-	path := panelLogPath()
+	path := h.panelLogPath()
 	if !fileUtils.Exists(path) {
 		ctx.JSON(http.StatusNotFound, response.Response{Code: http.StatusNotFound, Msg: "面板日志文件不存在: " + path})
 		return
@@ -147,7 +151,7 @@ func (h *LevelLogHandler) Stream(c *gin.Context) {
 
 	// 1️⃣ snapshot
 	serverLogPath := h.archive.ServerLogPath(clusterName, levelName)
-	lines, err := reader.Snapshot(serverLogPath, 100)
+	lines, err := h.reader.Snapshot(serverLogPath, 100)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -159,7 +163,7 @@ func (h *LevelLogHandler) Stream(c *gin.Context) {
 	flusher.Flush()
 
 	// 2️⃣ follow
-	ch, cancel, err := reader.Follow(serverLogPath)
+	ch, cancel, err := h.reader.Follow(serverLogPath)
 	if err != nil {
 		writeSSE(w, "error", err.Error())
 		flusher.Flush()
@@ -212,9 +216,12 @@ func (h *LevelLogHandler) GetServerLog(ctx *gin.Context) {
 	}
 	serverLogPath := h.archive.ServerLogPath(clusterName, levelName)
 	linesInt, err := strconv.Atoi(lines)
-	if err != nil {
-		ctx.JSON(400, gin.H{"error": "lines must be a number"})
+	if err != nil || linesInt <= 0 {
+		ctx.JSON(400, gin.H{"error": "lines must be a positive number"})
 		return
+	}
+	if linesInt > 5000 {
+		linesInt = 5000
 	}
 	read, err := fileUtils.ReverseRead(serverLogPath, uint(linesInt))
 	if err != nil {
@@ -278,8 +285,6 @@ func writeSSE(w io.Writer, event, data string) {
 
 	fmt.Fprint(w, "\n")
 }
-
-var reader = NewFileLogReader()
 
 type FileLogReader struct {
 	interval time.Duration
@@ -383,12 +388,14 @@ func (r *FileLogReader) Follow(
 		defer f.Close()
 
 		reader := bufio.NewReader(f)
+		ticker := time.NewTicker(r.interval)
+		defer ticker.Stop()
 
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(r.interval):
+			case <-ticker.C:
 				stat, err := f.Stat()
 				if err != nil {
 					continue
@@ -414,7 +421,11 @@ func (r *FileLogReader) Follow(
 						break
 					}
 					offset += int64(len(line))
-					out <- strings.TrimRight(line, "\r\n")
+					select {
+					case out <- strings.TrimRight(line, "\r\n"):
+					case <-ctx.Done():
+						return
+					}
 				}
 			}
 		}

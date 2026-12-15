@@ -19,20 +19,29 @@ func StartBeforeMiddleware(archive *archive.PathResolver, levelConfigUtils *leve
 	}
 }
 
-func copyOsFile() {
-
-}
-
 func customcommandsFile(ctx *gin.Context, archive *archive.PathResolver, levelConfigUtils *levelConfig.LevelConfigUtils) {
 	clusterName := context.GetClusterName(ctx)
-	config, _ := levelConfigUtils.GetLevelConfig(clusterName)
+	config, err := levelConfigUtils.GetLevelConfig(clusterName)
+	if err != nil || config == nil {
+		log.Println("读取世界配置失败:", err)
+		return
+	}
+	customcommands, err := fileUtils.ReadFile("./static/customcommands.lua")
+	if err != nil {
+		log.Println("读取 customcommands.lua 失败:", err)
+		return
+	}
 	for _, item := range config.LevelList {
 		levelName := item.File
 		levelPath := archive.LevelPath(clusterName, levelName)
 		path := filepath.Join(levelPath, "customcommands.lua")
-		_ = fileUtils.CreateFileIfNotExists(path)
-		customcommands, _ := fileUtils.ReadFile("./static/customcommands.lua")
-		fileUtils.WriterTXT(path, customcommands)
+		if err := fileUtils.CreateFileIfNotExists(path); err != nil {
+			log.Println("创建 customcommands.lua 失败:", err)
+			continue
+		}
+		if err := fileUtils.WriterTXT(path, customcommands); err != nil {
+			log.Println("写入 customcommands.lua 失败:", err)
+		}
 	}
 }
 
@@ -41,26 +50,25 @@ func makeRunVersion(ctx *gin.Context, archive *archive.PathResolver, levelConfig
 	version, _ := archive.GetLocalDstVersion(clusterName)
 	urlPath := ctx.Request.URL.Path
 	config, err := levelConfigUtils.GetLevelConfig(clusterName)
+	if err != nil || config == nil {
+		log.Println("读取世界配置失败:", err)
+		return
+	}
 	if strings.Contains(urlPath, "all") {
-		if err == nil {
-			for i := range config.LevelList {
+		for i := range config.LevelList {
+			config.LevelList[i].RunVersion = version
+			config.LevelList[i].Version = version
+		}
+	} else {
+		levelName := ctx.Query("levelName")
+		for i := range config.LevelList {
+			if config.LevelList[i].File == levelName {
 				config.LevelList[i].RunVersion = version
 				config.LevelList[i].Version = version
 			}
 		}
-	} else {
-		levelName := ctx.Query("levelName")
-		if err == nil {
-			for i := range config.LevelList {
-				if config.LevelList[i].File == levelName {
-					config.LevelList[i].RunVersion = version
-					config.LevelList[i].Version = version
-				}
-			}
-		}
 	}
-	err = levelConfigUtils.SaveLevelConfig(clusterName, config)
-	if err != nil {
+	if err := levelConfigUtils.SaveLevelConfig(clusterName, config); err != nil {
 		log.Println(err)
 	}
 }

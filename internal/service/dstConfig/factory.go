@@ -1,10 +1,11 @@
 package dstConfig
 
 import (
+	"dst-admin-go/internal/config"
+
 	"gorm.io/gorm"
 )
 
-func NewDstConfig(db *gorm.DB) Config {
-	dstConfig := NewOneDstConfig(db)
-	return &dstConfig
+func NewDstConfig(cfg *config.Config, db *gorm.DB) Config {
+	return NewOneDstConfig(cfg, db)
 }

@@ -13,34 +13,37 @@ const (
 	dstConfigKey   = "dst_config"
 )
 
-// ClusterMiddleware 从 HTTP Header 解析 cluster 名称并加载配置到 context
+// ClusterMiddleware loads the configured single cluster and injects it into the
+// gin context. A Cluster header is optional; when provided it must match the
+// configured cluster. This deliberately simplifies the previous fake
+// multi-cluster behaviour where any header was accepted.
 func ClusterMiddleware(dstConfigService dstConfig.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 
 		path := c.Request.URL.Path
-		if apiFilter(whitelist, path) {
+		if isPublicPath(path) {
 			c.Next()
 			return
 		}
 
-		// 从 Header 获取集群名称
-		clusterName := c.GetHeader("Cluster")
-
-		// 查询集群配置
-		config, err := dstConfigService.GetDstConfig(clusterName)
+		requested := c.GetHeader("Cluster")
+		config, err := dstConfigService.GetDstConfig("")
 		if err != nil {
-			c.JSON(http.StatusNotFound, response.Response{
-				Code: 500,
-				Msg:  "集群配置不存在: " + clusterName,
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, response.Response{
+				Code: 503,
+				Msg:  "集群配置读取失败: " + err.Error(),
 			})
-			c.Abort()
 			return
 		}
-
-		// 将集群名称和配置注入到 context
+		if requested != "" && requested != config.Cluster {
+			c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+				Code: 400,
+				Msg:  "仅支持当前配置的集群: " + config.Cluster,
+			})
+			return
+		}
 		c.Set(clusterNameKey, config.Cluster)
 		c.Set(dstConfigKey, config)
-
 		c.Next()
 	}
 }

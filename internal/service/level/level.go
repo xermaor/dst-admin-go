@@ -3,6 +3,7 @@ package level
 import (
 	"dst-admin-go/internal/pkg/utils/dstUtils"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
+	"dst-admin-go/internal/pkg/validate"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/game"
@@ -10,6 +11,7 @@ import (
 	"dst-admin-go/internal/service/levelConfig"
 	"errors"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -199,6 +201,12 @@ func (l *LevelService) UpdateLevels(clusterName string, levels []levelConfig.Lev
 
 // UpdateLevel 更新单个关卡配置
 func (l *LevelService) UpdateLevel(clusterName string, level *levelConfig.LevelInfo) error {
+	if !validate.SafeName(level.Uuid) {
+		return errors.New("无效的世界 uuid")
+	}
+	if level.LevelName != "" && !validate.DisplayName(level.LevelName) {
+		return errors.New("无效的世界名称")
+	}
 	levelFolderPath := filepath.Join(l.resolver.ClusterPath(clusterName), level.Uuid)
 	fileUtils.CreateDirIfNotExists(levelFolderPath)
 	l.initLevel(levelFolderPath, level)
@@ -208,39 +216,49 @@ func (l *LevelService) UpdateLevel(clusterName string, level *levelConfig.LevelI
 	if err != nil {
 		return err
 	}
+	found := false
 	for i := range levelConfig.LevelList {
 		if level.Uuid == levelConfig.LevelList[i].File {
 			levelConfig.LevelList[i].Name = level.LevelName
-			// 更新世界配置
-			l.initLevel(levelFolderPath, level)
+			found = true
 			break
 		}
 	}
-	err = l.levelConfigUtils.SaveLevelConfig(clusterName, levelConfig)
-	return err
+	if !found {
+		return errors.New("世界不存在: " + level.Uuid)
+	}
+	return l.levelConfigUtils.SaveLevelConfig(clusterName, levelConfig)
 }
 
 // CreateLevel 创建新关卡
 func (l *LevelService) CreateLevel(clusterName string, level *levelConfig.LevelInfo) error {
+	if level.LevelName != "" && !validate.DisplayName(level.LevelName) {
+		return errors.New("无效的世界名称")
+	}
 	uuid := ""
 	if level.Uuid == "" {
 		uuid = l.generateUUID()
 	} else {
+		if !validate.SafeName(level.Uuid) {
+			return errors.New("无效的世界 uuid")
+		}
 		uuid = level.Uuid
 	}
 	levelFolderPath := filepath.Join(l.resolver.ClusterPath(clusterName), uuid)
-	fileUtils.CreateDirIfNotExists(levelFolderPath)
+	if err := os.MkdirAll(levelFolderPath, 0755); err != nil {
+		return err
+	}
 	l.initLevel(levelFolderPath, level)
 
 	// 记录level.json 文件
 	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
 	if err != nil {
+		_ = fileUtils.DeleteDir(levelFolderPath)
 		return err
 	}
 	config.LevelList = append(config.LevelList, levelConfig.Item{Name: level.LevelName, File: uuid})
-	err = l.levelConfigUtils.SaveLevelConfig(clusterName, config)
-	if err != nil {
-		err := fileUtils.DeleteFile(filepath.Join(l.resolver.ClusterPath(clusterName), uuid))
+	if err := l.levelConfigUtils.SaveLevelConfig(clusterName, config); err != nil {
+		_ = fileUtils.DeleteDir(levelFolderPath)
 		return err
 	}
 	level.Uuid = uuid
@@ -249,6 +267,9 @@ func (l *LevelService) CreateLevel(clusterName string, level *levelConfig.LevelI
 
 // CleanLevel 清理世界的存档会话文件（save/session），保留世界配置与端口设置。
 func (l *LevelService) CleanLevel(clusterName, levelName string) error {
+	if !validate.SafeName(levelName) {
+		return errors.New("无效的世界名称")
+	}
 	exists := false
 	for _, item := range l.GetLevelList(clusterName) {
 		if item.Uuid == levelName {
@@ -261,7 +282,10 @@ func (l *LevelService) CleanLevel(clusterName, levelName string) error {
 	}
 
 	status, err := l.gameProcess.Status(clusterName, levelName)
-	if err == nil && status {
+	if err != nil {
+		return err
+	}
+	if status {
 		return errors.New("请先停止该世界再清理存档")
 	}
 
@@ -274,19 +298,37 @@ func (l *LevelService) CleanLevel(clusterName, levelName string) error {
 
 // DeleteLevel 删除关卡
 func (l *LevelService) DeleteLevel(clusterName string, levelName string) error {
+	if !validate.SafeName(levelName) {
+		return errors.New("无效的世界名称")
+	}
+	exists := false
+	for _, item := range l.GetLevelList(clusterName) {
+		if item.Uuid == levelName {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		return errors.New("世界不存在: " + levelName)
+	}
 	// 停止关卡服务
-	l.gameProcess.Stop(clusterName, levelName)
+	if err := l.gameProcess.Stop(clusterName, levelName); err != nil {
+		return err
+	}
 
 	// 删除关卡目录
-	err := fileUtils.DeleteDir(filepath.Join(l.resolver.ClusterPath(clusterName), levelName))
-	if err != nil {
+	levelPath := filepath.Join(l.resolver.ClusterPath(clusterName), levelName)
+	if levelPath == filepath.Clean(l.resolver.ClusterPath(clusterName)) {
+		return errors.New("拒绝删除集群根目录")
+	}
+	if err := fileUtils.DeleteDir(levelPath); err != nil {
 		return err
 	}
 
 	// 删除 json 文件中的记录
 	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
 	if err != nil {
-		log.Panicln("删除文件失败")
+		return err
 	}
 	newLevelsConfig := levelConfig.LevelConfig{}
 	for i := range config.LevelList {
@@ -314,13 +356,16 @@ func (l *LevelService) initLevel(levelFolderPath string, level *levelConfig.Leve
 
 	fileUtils.WriterTXT(lPath, level.Leveldataoverride)
 	fileUtils.WriterTXT(mPath, level.Modoverrides)
-	serverBuf := l.ParseTemplate(level.ServerIni)
+	serverBuf, err := l.ParseTemplate(level.ServerIni)
+	if err != nil {
+		log.Println("解析 server.ini 模板失败:", err)
+		return
+	}
 	fileUtils.WriterTXT(sPath, serverBuf)
 }
 
 // ParseTemplate 解析服务器配置模板
-func (l *LevelService) ParseTemplate(serverIni levelConfig.ServerIni) string {
-	// 使用 gameConfig 中的 ParseTemplate 方法
+func (l *LevelService) ParseTemplate(serverIni levelConfig.ServerIni) (string, error) {
 	return dstUtils.ParseTemplate(gameConfig.ServerIniTemplate, serverIni)
 }
 

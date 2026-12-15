@@ -438,11 +438,8 @@ type LevelInstance struct {
 }
 
 func NewLevelInstance(cluster, levelName string, bin int, steamcmd, dstServerInstall, ugc_directory, persistent_storage_root, conf_dir string) *LevelInstance {
-	running := atomic.Bool{}
-	running.Store(false)
 	game := &LevelInstance{
 		lock:                    sync.Mutex{},
-		running:                 running,
 		cluster:                 cluster,
 		levelName:               levelName,
 		bin:                     bin,

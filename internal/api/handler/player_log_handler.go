@@ -1,11 +1,8 @@
 package handler
 
 import (
-	"dst-admin-go/internal/database"
-	"dst-admin-go/internal/model"
 	"dst-admin-go/internal/pkg/response"
-	"fmt"
-	"log"
+	"dst-admin-go/internal/service/playerlog"
 	"net/http"
 	"strconv"
 
@@ -13,16 +10,17 @@ import (
 )
 
 type PlayerLogHandler struct {
+	service *playerlog.Service
 }
 
-func NewPlayerLogHandler() *PlayerLogHandler {
-	return &PlayerLogHandler{}
+func NewPlayerLogHandler(service *playerlog.Service) *PlayerLogHandler {
+	return &PlayerLogHandler{service: service}
 }
 
 func (l *PlayerLogHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/player/log", l.PlayerLogQueryPage)
 	router.POST("/api/player/log/delete", l.DeletePlayerLog)
-	router.GET("/api/player/log/delete/all", l.DeletePlayerLogAll)
+	router.POST("/api/player/log/delete/all", l.DeletePlayerLogAll)
 }
 
 // PlayerLogQueryPage 生成 swagger 文档注释
@@ -40,79 +38,32 @@ func (l *PlayerLogHandler) RegisterRoute(router *gin.RouterGroup) {
 // @Success 200 {object} response.Response
 // @Router /api/player/log [get]
 func (l *PlayerLogHandler) PlayerLogQueryPage(ctx *gin.Context) {
-
-	//获取查询参数
-	//name := ctx.Query("name")
-	//kuId := ctx.Query("kuId")
-	//steamId := ctx.Query("steamId")
-	//role := ctx.Query("role")
-	//action := ctx.Query("action")
-
 	page, _ := strconv.Atoi(ctx.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(ctx.DefaultQuery("size", "10"))
-
-	if page <= 0 {
-		page = 1
+	filter := playerlog.Filter{
+		Name:    ctx.Query("name"),
+		KuID:    ctx.Query("kuId"),
+		SteamID: ctx.Query("steamId"),
+		Role:    ctx.Query("role"),
+		Action:  ctx.Query("action"),
+		IP:      ctx.Query("ip"),
 	}
-	if size < 0 {
-		size = 10
+	result, err := l.service.QueryPage(filter, page, size)
+	if err != nil {
+		response.FailWithMessage("查询玩家日志失败: "+err.Error(), ctx)
+		return
 	}
-
-	db := database.Db
-	db2 := database.Db
-	if name, isExist := ctx.GetQuery("name"); isExist {
-		db = db.Where("name LIKE ?", "%"+name+"%")
-		db2 = db2.Where("name LIKE ?", "%"+name+"%")
-	}
-	if kuId, isExist := ctx.GetQuery("kuId"); isExist {
-		db = db.Where("ku_id LIKE ?", "%"+kuId+"%")
-		db2 = db2.Where("ku_id LIKE ?", "%"+kuId+"%")
-	}
-	if steamId, isExist := ctx.GetQuery("steamId"); isExist {
-		db = db.Where("steamId LIKE ?", "%"+steamId+"%")
-		db2 = db2.Where("steamId LIKE ?", "%"+steamId+"%")
-	}
-	if role, isExist := ctx.GetQuery("role"); isExist {
-		db = db.Where("role LIKE ?", "%"+role+"%")
-		db2 = db2.Where("role LIKE ?", "%"+role+"%")
-	}
-	if action, isExist := ctx.GetQuery("action"); isExist {
-		db = db.Where("action LIKE ?", "%"+action+"%")
-		db2 = db2.Where("action LIKE ?", "%"+action+"%")
-	}
-	if ip, isExist := ctx.GetQuery("ip"); isExist {
-		db = db.Where("ip LIKE ?", "%"+ip+"%")
-		db2 = db2.Where("ip LIKE ?", "%"+ip+"%")
-	}
-
-	db = db.Order("created_at desc").Limit(size).Offset((page - 1) * size)
-
-	playerLogs := make([]model.PlayerLog, 0)
-
-	if err := db.Find(&playerLogs).Error; err != nil {
-		fmt.Println(err.Error())
-	}
-
-	var total int64
-	db2.Model(&model.PlayerLog{}).Count(&total)
-
-	totalPages := total / int64(size)
-	if total%int64(size) != 0 {
-		totalPages++
-	}
-
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,
 		Msg:  "success",
 		Data: response.Page{
-			Data:       playerLogs,
-			Page:       page,
-			Size:       size,
-			Total:      total,
-			TotalPages: totalPages,
+			Data:       result.Data,
+			Page:       result.Page,
+			Size:       result.Size,
+			Total:      result.Total,
+			TotalPages: result.TotalPages,
 		},
 	})
-
 }
 
 // DeletePlayerLog 删除玩家日志
@@ -126,19 +77,19 @@ func (l *PlayerLogHandler) DeletePlayerLog(ctx *gin.Context) {
 	var payload struct {
 		Ids []int64 `json:"ids"`
 	}
-	err := ctx.ShouldBind(&payload)
-	if err != nil {
-		log.Panicln(err)
+	if err := ctx.ShouldBindJSON(&payload); err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "参数解析失败: " + err.Error()})
+		return
 	}
-	db := database.Db
-
-	db.Delete(&model.PlayerLog{}, payload.Ids)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: nil,
-	})
+	if len(payload.Ids) == 0 {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "ids 不能为空"})
+		return
+	}
+	if err := l.service.DeleteIDs(payload.Ids); err != nil {
+		response.FailWithMessage("删除玩家日志失败: "+err.Error(), ctx)
+		return
+	}
+	response.OkWithMessage("success", ctx)
 }
 
 // DeletePlayerLogAll 删除所有玩家日志
@@ -146,22 +97,11 @@ func (l *PlayerLogHandler) DeletePlayerLog(ctx *gin.Context) {
 // @Description 删除所有玩家
 // @Tags playerLog
 // @Success 200 {object} response.Response
-// @Router /api/player/log/delete/all [get]
+// @Router /api/player/log/delete/all [post]
 func (l *PlayerLogHandler) DeletePlayerLogAll(ctx *gin.Context) {
-
-	db := database.Db
-	db.Delete(&model.PlayerLog{})
-
-	// 删除所有记录
-	result := db.Where("1 = 1").Delete(&model.PlayerLog{})
-
-	if result.Error != nil {
-		log.Panicln(result.Error)
+	if err := l.service.DeleteAll(); err != nil {
+		response.FailWithMessage("删除玩家日志失败: "+err.Error(), ctx)
+		return
 	}
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: nil,
-	})
+	response.OkWithMessage("success", ctx)
 }

@@ -7,6 +7,8 @@ port: 8082
 dataDir: "./data"
 #数据库
 database: dst-db
+#可选：远端模组目录 HTTPS JSON 地址（与内置目录合并）
+#modCatalogUrl: "https://example.com/mod-catalog.json"
 #自动检测 单位都是 分钟
 autoCheck:
   # 森林状态检测间隔时间

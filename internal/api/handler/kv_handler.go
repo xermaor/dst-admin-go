@@ -1,23 +1,19 @@
 package handler
 
 import (
-	"dst-admin-go/internal/model"
 	"dst-admin-go/internal/pkg/response"
-	"log"
+	"dst-admin-go/internal/service/kv"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 type KvHandler struct {
-	db *gorm.DB
+	service *kv.Service
 }
 
-func NewKvHandler(db *gorm.DB) *KvHandler {
-	return &KvHandler{
-		db: db,
-	}
+func NewKvHandler(service *kv.Service) *KvHandler {
+	return &KvHandler{service: service}
 }
 
 func (i *KvHandler) RegisterRoute(router *gin.RouterGroup) {
@@ -33,18 +29,12 @@ func (i *KvHandler) RegisterRoute(router *gin.RouterGroup) {
 // @Success 200 {object} response.Response
 // @Router /api/kv [get]
 func (i *KvHandler) GetKv(ctx *gin.Context) {
-
-	key := ctx.Query("key")
-	db := i.db
-	kv := model.KV{}
-	db.Where("key = ?", key).Find(&kv)
-	//if kv.Value != "Y" {
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: kv.Value,
-	})
+	value, err := i.service.Get(ctx.Query("key"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
+	}
+	response.OkWithData(value, ctx)
 }
 
 // SaveKv 生成 swagger 文档注释
@@ -56,25 +46,17 @@ func (i *KvHandler) GetKv(ctx *gin.Context) {
 // @Success 200 {object} response.Response
 // @Router /api/kv [post]
 func (i *KvHandler) SaveKv(ctx *gin.Context) {
-
-	kv := model.KV{}
-	err := ctx.ShouldBind(&kv)
-	if err != nil {
-		log.Panicln(err)
+	var payload struct {
+		Key   string `json:"key" form:"key"`
+		Value string `json:"value" form:"value"`
 	}
-	db := i.db
-	oldKv := model.KV{}
-	db.Where("key = ?", kv.Key).Find(&oldKv)
-	if oldKv.ID == 0 {
-		db.Create(&kv)
-	} else {
-		oldKv.Value = kv.Value
-		db.Save(&oldKv)
+	if err := ctx.ShouldBind(&payload); err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "参数解析失败: " + err.Error()})
+		return
 	}
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: kv.Value,
-	})
+	if err := i.service.Set(payload.Key, payload.Value); err != nil {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error()})
+		return
+	}
+	response.OkWithData(payload.Value, ctx)
 }

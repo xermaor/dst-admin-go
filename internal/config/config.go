@@ -1,8 +1,8 @@
 package config
 
 import (
-	"fmt"
-	"io/ioutil"
+	"log"
+	"os"
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
@@ -19,7 +19,10 @@ type Config struct {
 	WanIP             string `yaml:"wanip"`
 	WhiteAdminIP      string `yaml:"whiteadminip"`
 	Token             string `yaml:"token"`
+	AgentToken        string `yaml:"agentToken"`
 	DstVersionUrl     string `yaml:"dstVersionUrl"`
+	LuaJitCatalogURL  string `yaml:"luajitCatalogUrl"`
+	ModCatalogURL     string `yaml:"modCatalogUrl"`
 	AutoUpdateModinfo struct {
 		Enable              bool `yaml:"enable"`
 		CheckInterval       int  `yaml:"checkInterval"`
@@ -33,17 +36,17 @@ const (
 	DefaultDataDir    = "./"
 )
 
-var Cfg *Config
-
 func Load() *Config {
-	yamlFile, err := ioutil.ReadFile(DefaultConfigPath)
+	c := &Config{}
+	yamlFile, err := os.ReadFile(DefaultConfigPath)
 	if err != nil {
-		fmt.Println(err.Error())
+		log.Printf("读取配置文件 %s 失败: %v", DefaultConfigPath, err)
+	} else if err = yaml.Unmarshal(yamlFile, c); err != nil {
+		log.Printf("解析配置文件 %s 失败: %v", DefaultConfigPath, err)
+		c = &Config{}
 	}
-	var c *Config
-	err = yaml.Unmarshal(yamlFile, &c)
-	if err != nil {
-		fmt.Println(err.Error())
+	if c == nil {
+		c = &Config{}
 	}
 	if c.Port == "" {
 		c.Port = DefaultPort
@@ -60,7 +63,6 @@ func Load() *Config {
 	if c.DstVersionUrl == "" {
 		c.DstVersionUrl = "http://ver.tugos.cn/getLocalVersion"
 	}
-	Cfg = c
 	return c
 }
 

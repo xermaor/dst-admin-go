@@ -10,6 +10,8 @@ import (
 	"dst-admin-go/internal/service/gameArchive"
 	"dst-admin-go/internal/service/level"
 	"dst-admin-go/internal/service/levelConfig"
+	"dst-admin-go/internal/service/operation"
+	"dst-admin-go/internal/service/world"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 )
 
@@ -38,6 +41,9 @@ type GameHandler struct {
 	gameArchive      *gameArchive.GameArchive
 	levelConfigUtils *levelConfig.LevelConfigUtils
 	archive          *archive.PathResolver
+	leases           *operation.LeaseManager
+	jobs             *operation.JobService
+	audit            *world.Service
 }
 
 func NewGameHandler(process game.Process, levelService *level.LevelService, gameArchive *gameArchive.GameArchive, levelConfigUtils *levelConfig.LevelConfigUtils, archive *archive.PathResolver) *GameHandler {
@@ -50,21 +56,47 @@ func NewGameHandler(process game.Process, levelService *level.LevelService, game
 	}
 }
 
+// SetOperation injects lease and job services used for long-running operations.
+func (p *GameHandler) SetOperation(leases *operation.LeaseManager, jobs *operation.JobService) {
+	p.leases = leases
+	p.jobs = jobs
+}
+
+// SetAudit injects console command auditing.
+func (p *GameHandler) SetAudit(audit *world.Service) {
+	p.audit = audit
+}
+
+func (p *GameHandler) runOperation(kind, clusterName, target string, fn func() error) error {
+	exec := func() error {
+		if p.jobs != nil {
+			_, err := p.jobs.RunSync(kind, clusterName, target, func(update func(int, string)) (interface{}, error) {
+				update(10, "执行中")
+				if err := fn(); err != nil {
+					return nil, err
+				}
+				update(100, "完成")
+				return nil, nil
+			})
+			return err
+		}
+		return fn()
+	}
+	if p.leases == nil {
+		return exec()
+	}
+	return p.leases.WithLease("game:"+clusterName+":"+target, "game-handler", exec)
+}
+
 func (p *GameHandler) RegisterRoute(router *gin.RouterGroup) {
-	startChain := []gin.HandlerFunc{middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils), p.Start}
-	router.GET("/api/game/8level/start", startChain...)
-	router.POST("/api/game/8level/start", startChain...)
-	router.GET("/api/game/8level/stop", p.Stop)
+	router.POST("/api/game/8level/start", middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils), p.Start)
 	router.POST("/api/game/8level/stop", p.Stop)
-	router.GET("/api/game/8level/start/all", startChain...)
 	router.POST("/api/game/8level/start/all", middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils), p.StartAll)
-	router.GET("/api/game/8level/stop/all", p.StopAll)
 	router.POST("/api/game/8level/stop/all", p.StopAll)
 	router.POST("/api/game/8level/command", p.Command)
 	router.GET("/api/game/8level/status", p.Status)
 	router.GET("/api/game/archive", p.GameArchive)
 	router.GET("/api/game/system/info/stream", p.SystemInfoStream)
-	router.GET("/api/game/clean/level", p.CleanLevel)
 	router.POST("/api/game/clean/level", p.CleanLevel)
 }
 
@@ -126,11 +158,13 @@ func (p *GameHandler) Stop(ctx *gin.Context) {
 		ctx.JSON(400, response.Response{Code: 400, Msg: "invalid levelName"})
 		return
 	}
-	err := p.process.Stop(clusterName, levelName)
+	err := p.runOperation("game.stop", clusterName, levelName, func() error {
+		return p.process.Stop(clusterName, levelName)
+	})
 	if err != nil {
-		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "failed to stop game server: " + err.Error()})
+		response.FailWithMessage("failed to stop game server: "+err.Error(), ctx)
 	} else {
-		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "success"})
+		response.OkWithMessage("success", ctx)
 	}
 }
 
@@ -157,11 +191,13 @@ func (p *GameHandler) Start(ctx *gin.Context) {
 		ctx.JSON(400, response.Response{Code: 400, Msg: "invalid levelName"})
 		return
 	}
-	err := p.process.Start(clusterName, levelName)
+	err := p.runOperation("game.start", clusterName, levelName, func() error {
+		return p.process.Start(clusterName, levelName)
+	})
 	if err != nil {
-		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "failed to start game server: " + err.Error()})
+		response.FailWithMessage("failed to start game server: "+err.Error(), ctx)
 	} else {
-		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "success"})
+		response.OkWithMessage("success", ctx)
 	}
 }
 
@@ -175,11 +211,13 @@ func (p *GameHandler) Start(ctx *gin.Context) {
 // @Router /api/game/start/all [get]
 func (p *GameHandler) StartAll(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
-	err := p.process.StartAll(clusterName)
+	err := p.runOperation("game.start_all", clusterName, "all", func() error {
+		return p.process.StartAll(clusterName)
+	})
 	if err != nil {
-		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "failed to start all game servers: " + err.Error()})
+		response.FailWithMessage("failed to start all game servers: "+err.Error(), ctx)
 	} else {
-		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "success"})
+		response.OkWithMessage("success", ctx)
 	}
 }
 
@@ -193,11 +231,13 @@ func (p *GameHandler) StartAll(ctx *gin.Context) {
 // @Router /api/game/stop/all [get]
 func (p *GameHandler) StopAll(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
-	err := p.process.StopAll(clusterName)
+	err := p.runOperation("game.stop_all", clusterName, "all", func() error {
+		return p.process.StopAll(clusterName)
+	})
 	if err != nil {
-		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "failed to stop all game servers: " + err.Error()})
+		response.FailWithMessage("failed to stop all game servers: "+err.Error(), ctx)
 	} else {
-		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "success"})
+		response.OkWithMessage("success", ctx)
 	}
 }
 
@@ -233,11 +273,28 @@ func (p *GameHandler) Command(ctx *gin.Context) {
 		return
 	}
 	status, err := p.process.Status(clusterName, command.LevelName)
+	if err != nil {
+		response.FailWithMessage("读取世界状态失败: "+err.Error(), ctx)
+		return
+	}
 	if !status {
 		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "game server is not running"})
 		return
 	}
 	err = p.process.Command(clusterName, command.LevelName, command.Command)
+	operator := "unknown"
+	if session := sessions.Default(ctx); session != nil {
+		if username, ok := session.Get("username").(string); ok && username != "" {
+			operator = username
+		}
+	}
+	if p.audit != nil {
+		message := ""
+		if err != nil {
+			message = err.Error()
+		}
+		_ = p.audit.RecordConsole(clusterName, command.LevelName, command.Command, operator, err == nil, message)
+	}
 	if err != nil {
 		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "failed to run command: " + err.Error()})
 		return

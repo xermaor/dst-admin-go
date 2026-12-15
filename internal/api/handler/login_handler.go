@@ -1,29 +1,13 @@
 package handler
 
 import (
-	"dst-admin-go/internal/config"
-	"dst-admin-go/internal/database"
-	"dst-admin-go/internal/model"
 	"dst-admin-go/internal/pkg/response"
-	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/login"
-	"log"
+	"errors"
 	"net/http"
-	"path/filepath"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
-
-// passwordPath 账户信息文件的完整路径，与 dst_config 共用同一个数据目录
-func passwordPath() string {
-	return filepath.Join(config.Cfg.DataDir, "password.txt")
-}
-
-// firstInitMarkerPath 首次初始化标记文件的完整路径
-func firstInitMarkerPath() string {
-	return filepath.Join(config.Cfg.DataDir, "first")
-}
 
 type LoginHandler struct {
 	loginService *login.LoginService
@@ -38,7 +22,7 @@ func NewLoginHandler(loginService *login.LoginService) *LoginHandler {
 func (h *LoginHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/user", h.GetUserInfo)
 	router.POST("/api/login", h.Login)
-	router.GET("/api/logout", h.Logout)
+	router.POST("/api/logout", h.Logout)
 	router.POST("/api/change/password", h.ChangePassword)
 	router.POST("/api/user", h.UpdateUserInfo)
 	router.GET("/api/init", h.CheckIsFirst)
@@ -52,12 +36,21 @@ func (h *LoginHandler) RegisterRoute(router *gin.RouterGroup) {
 // @Accept json
 // @Produce json
 // @Success 200 {object} response.Response{data=login.UserInfo}
-// @Router /api/user/info [get]
+// @Router /api/user [get]
 func (h *LoginHandler) GetUserInfo(ctx *gin.Context) {
+	info, err := h.loginService.GetUserInfo()
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, response.Response{
+			Code: 500,
+			Msg:  "读取用户信息失败: " + err.Error(),
+			Data: nil,
+		})
+		return
+	}
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,
-		Msg:  "Init user success",
-		Data: h.loginService.GetUserInfo(),
+		Msg:  "success",
+		Data: info,
 	})
 }
 
@@ -69,7 +62,7 @@ func (h *LoginHandler) GetUserInfo(ctx *gin.Context) {
 // @Produce json
 // @Param user body login.UserInfo true "用户信息"
 // @Success 200 {object} response.Response
-// @Router /api/user/login [post]
+// @Router /api/login [post]
 func (h *LoginHandler) Login(ctx *gin.Context) {
 	var userInfo login.UserInfo
 	err := ctx.ShouldBind(&userInfo)
@@ -82,8 +75,8 @@ func (h *LoginHandler) Login(ctx *gin.Context) {
 		return
 	}
 
-	response := h.loginService.Login(userInfo, ctx)
-	ctx.JSON(http.StatusOK, response)
+	res := h.loginService.Login(userInfo, ctx)
+	ctx.JSON(http.StatusOK, res)
 }
 
 // Logout 用户登出
@@ -93,7 +86,7 @@ func (h *LoginHandler) Login(ctx *gin.Context) {
 // @Accept json
 // @Produce json
 // @Success 200 {object} response.Response
-// @Router /api/user/logout [get]
+// @Router /api/logout [post]
 func (h *LoginHandler) Logout(ctx *gin.Context) {
 	h.loginService.Logout(ctx)
 	ctx.JSON(http.StatusOK, response.Response{
@@ -111,7 +104,7 @@ func (h *LoginHandler) Logout(ctx *gin.Context) {
 // @Produce json
 // @Param password body object true "新密码"
 // @Success 200 {object} response.Response
-// @Router /api/user/changePassword [post]
+// @Router /api/change/password [post]
 func (h *LoginHandler) ChangePassword(ctx *gin.Context) {
 	var body struct {
 		NewPassword string `json:"newPassword"`
@@ -124,9 +117,9 @@ func (h *LoginHandler) ChangePassword(ctx *gin.Context) {
 		})
 		return
 	}
-	response := h.loginService.ChangePassword(body.NewPassword)
+	res := h.loginService.ChangePassword(body.NewPassword)
 
-	ctx.JSON(http.StatusOK, response)
+	ctx.JSON(http.StatusOK, res)
 }
 
 // UpdateUserInfo 更新用户信息
@@ -137,7 +130,7 @@ func (h *LoginHandler) ChangePassword(ctx *gin.Context) {
 // @Produce json
 // @Param user body object true "用户信息"
 // @Success 200 {object} response.Response
-// @Router /api/user/update [post]
+// @Router /api/user [post]
 func (h *LoginHandler) UpdateUserInfo(ctx *gin.Context) {
 	var body struct {
 		Username    string `json:"username"`
@@ -153,14 +146,12 @@ func (h *LoginHandler) UpdateUserInfo(ctx *gin.Context) {
 		})
 		return
 	}
-	fileUtils.CreateDirIfNotExists(config.Cfg.DataDir)
-	err := fileUtils.WriterLnFile(passwordPath(), []string{
-		"username = " + body.Username,
-		"password = " + body.Password,
-		"displayName=" + body.DisplayName,
-		"photoURL=" + body.PhotoURL,
-	})
-	if err != nil {
+	if err := h.loginService.UpdateUserInfo(login.UserInfo{
+		Username:    body.Username,
+		DisplayName: body.DisplayName,
+		PhotoURL:    body.PhotoURL,
+		Password:    body.Password,
+	}); err != nil {
 		ctx.JSON(http.StatusInternalServerError, response.Response{
 			Code: 500,
 			Msg:  "修改用户信息失败: " + err.Error(),
@@ -186,37 +177,27 @@ func (h *LoginHandler) UpdateUserInfo(ctx *gin.Context) {
 // @Success 200 {object} response.Response
 // @Router /api/init [post]
 func (h *LoginHandler) InitFirst(ctx *gin.Context) {
-	db := database.Db
-	kv := model.KV{}
-	db.Where("key = 'FIRST_INIT'").First(&kv)
-	if kv.Value == "TRUE" || fileUtils.Exists(firstInitMarkerPath()) {
-		log.Panicln("非法请求")
-	}
 	var payload struct {
 		UserInfo login.UserInfo `json:"userInfo"`
 	}
-	err := ctx.BindJSON(&payload)
-	if err != nil {
+	if err := ctx.BindJSON(&payload); err != nil {
 		ctx.JSON(http.StatusBadRequest, response.Response{
 			Code: 400,
 			Msg:  "Invalid request body: " + err.Error(),
 			Data: nil,
 		})
+		return
 	}
-	// 事务
-	// 记录已经初始化
-	// 保存用户信息
-	err = db.Transaction(func(tx *gorm.DB) error {
-		tx.Create(&model.KV{Key: "FIRST_INIT", Value: "TRUE"})
-		h.loginService.InitUserInfo(payload.UserInfo)
-		return nil
-	})
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, response.Response{
-			Code: 500,
-			Msg:  "初始化失败: " + err.Error(),
-			Data: nil,
-		})
+	if err := h.loginService.InitFirst(payload.UserInfo); err != nil {
+		switch {
+		case errors.Is(err, login.ErrAlreadyInitialized):
+			ctx.JSON(http.StatusConflict, response.Response{Code: 409, Msg: "系统已初始化", Data: nil})
+		case errors.Is(err, login.ErrInvalidInput):
+			ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: err.Error(), Data: nil})
+		default:
+			ctx.JSON(http.StatusInternalServerError, response.Response{Code: 500, Msg: "初始化失败: " + err.Error(), Data: nil})
+		}
+		return
 	}
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,
@@ -234,17 +215,15 @@ func (h *LoginHandler) InitFirst(ctx *gin.Context) {
 // @Success 200 {object} response.Response
 // @Router /api/init [get]
 func (h *LoginHandler) CheckIsFirst(ctx *gin.Context) {
-
-	exist := false
-	db := database.Db
-	kv := model.KV{}
-	db.Where("key = 'FIRST_INIT'").First(&kv)
-	if kv.Value == "TRUE" {
-		exist = true
-	} else {
-		exist = fileUtils.Exists(firstInitMarkerPath())
+	exist, err := h.loginService.IsInitialized()
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, response.Response{
+			Code: 500,
+			Msg:  "检查初始化状态失败: " + err.Error(),
+			Data: nil,
+		})
+		return
 	}
-
 	code := 200
 	msg := "is first"
 	if exist {

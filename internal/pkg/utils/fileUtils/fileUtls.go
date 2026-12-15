@@ -154,6 +154,9 @@ func ReverseRead(filename string, lineNum uint) ([]string, error) {
 	defer file.Close()
 	//获取文件大小
 	fs, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
 	fileSize := fs.Size()
 
 	var offset int64 = -1   //偏移量，初始化为-1，若为0则会读到EOF

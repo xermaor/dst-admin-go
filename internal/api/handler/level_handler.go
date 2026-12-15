@@ -71,7 +71,7 @@ func (h *LevelHandler) UpdateLevel(ctx *gin.Context) {
 		return
 	}
 
-	if !validateLevelName(ctx, world.LevelName) || !validateUUID(ctx, world.Uuid) {
+	if !validateDisplayName(ctx, "levelName", world.LevelName) || !validateUUID(ctx, world.Uuid) {
 		return
 	}
 	err := h.levelService.UpdateLevel(clusterName, &world)
@@ -113,7 +113,7 @@ func (h *LevelHandler) CreateLevel(ctx *gin.Context) {
 		return
 	}
 
-	if !validateLevelName(ctx, world.LevelName) || !validateUUID(ctx, world.Uuid) {
+	if !validateDisplayName(ctx, "levelName", world.LevelName) || !validateUUID(ctx, world.Uuid) {
 		return
 	}
 	err := h.levelService.CreateLevel(clusterName, &world)
@@ -190,7 +190,7 @@ func (h *LevelHandler) UpdateLevels(ctx *gin.Context) {
 	}
 
 	for _, world := range payload.Levels {
-		if !validateLevelName(ctx, world.LevelName) || !validateUUID(ctx, world.Uuid) {
+		if !validateDisplayName(ctx, "levelName", world.LevelName) || !validateUUID(ctx, world.Uuid) {
 			return
 		}
 	}

@@ -1,12 +1,13 @@
 package update
 
 import (
-	"dst-admin-go/internal/pkg/utils/shellUtils"
+	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/moddownload"
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 )
 
@@ -27,21 +28,44 @@ func (u LinuxUpdate) Update(clusterName string) error {
 	if err != nil {
 		return err
 	}
-	updateCommand, err := LinuxUpdateCommand(config)
-	if err != nil {
-		return err
+	steamcmd := config.Steamcmd
+	if steamcmd == "" {
+		return fmt.Errorf("未配置 steamcmd 路径")
 	}
-	log.Println("正在更新游戏", "cluster: ", clusterName, "command: ", updateCommand)
-	_, err = shellUtils.Shell(updateCommand)
-	if err == nil {
-		return u.repairAfterUpdate(clusterName)
+	installDir := config.Force_install_dir
+	if config.Beta == 1 {
+		installDir += "-beta"
+	}
+	args := []string{"+login", "anonymous", "+force_install_dir", installDir, "+app_update", "343050"}
+	if config.Beta == 1 {
+		args = append(args, "-beta", "updatebeta")
+	}
+	args = append(args, "validate", "+quit")
+
+	run := func() error {
+		var cmd *exec.Cmd
+		if config.Bin == 86 {
+			cmd = exec.Command("box86", append([]string{"./linux32/steamcmd"}, args...)...)
+			cmd.Dir = steamcmd
+		} else if fileUtils.Exists(filepath.Join(steamcmd, "steamcmd.sh")) {
+			cmd = exec.Command(filepath.Join(steamcmd, "steamcmd.sh"), args...)
+		} else {
+			cmd = exec.Command(filepath.Join(steamcmd, "steamcmd"), args...)
+		}
+		log.Println("正在更新游戏", "cluster: ", clusterName, "command: ", cmd)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("更新游戏失败: %w: %s", err, string(output))
+		}
+		return nil
 	}
 
-	log.Println("更新游戏失败，清理 Steam 下载缓存后重试一次", "cluster: ", clusterName, "error: ", err)
-	cleanupSteamDownloadCache(config)
-	_, retryErr := shellUtils.Shell(updateCommand)
-	if retryErr != nil {
-		return retryErr
+	if err := run(); err != nil {
+		log.Println("更新游戏失败，清理 Steam 下载缓存后重试一次", "cluster: ", clusterName, "error: ", err)
+		cleanupSteamDownloadCache(config)
+		if retryErr := run(); retryErr != nil {
+			return retryErr
+		}
 	}
 	return u.repairAfterUpdate(clusterName)
 }

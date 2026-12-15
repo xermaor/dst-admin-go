@@ -29,7 +29,9 @@ type BackupStrategy struct {
 func (s *BackupStrategy) Execute(clusterName, uuid string) {
 	log.Printf("执行备份任务: cluster=%s, uuid=%s", clusterName, uuid)
 	if s.context != nil && s.context.BackupService != nil {
-		s.context.BackupService.CreateBackup(clusterName, "")
+		if err := s.context.BackupService.CreateBackup(clusterName, ""); err != nil {
+			log.Println("执行备份任务失败:", err)
+		}
 	}
 }
 

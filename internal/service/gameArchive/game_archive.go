@@ -29,14 +29,16 @@ type GameArchive struct {
 	level      *level.LevelService
 	archive    *archive.PathResolver
 	patch      *flpatch.Service
+	cfg        *config.Config
 }
 
-func NewGameArchive(gameConfig *gameConfig.GameConfig, level *level.LevelService, archive *archive.PathResolver, patch *flpatch.Service) *GameArchive {
+func NewGameArchive(cfg *config.Config, gameConfig *gameConfig.GameConfig, level *level.LevelService, archive *archive.PathResolver, patch *flpatch.Service) *GameArchive {
 	return &GameArchive{
 		gameConfig: gameConfig,
 		level:      level,
 		archive:    archive,
 		patch:      patch,
+		cfg:        cfg,
 	}
 }
 
@@ -153,8 +155,8 @@ func (d *GameArchive) GetGameArchive(clusterName string) GameArchiveInfo {
 		password := clusterIni.ClusterPassword
 		serverIni := d.level.GetServerIni(path.Join(basePath, "Master", "server.ini"), true)
 		wanip := d.patch.DirectConnectHost(clusterName)
-		if wanip == "" {
-			wanip = strings.TrimSpace(config.Cfg.WanIP)
+		if wanip == "" && d.cfg != nil {
+			wanip = strings.TrimSpace(d.cfg.WanIP)
 		}
 		if wanip == "" {
 			ipv4, err := d.GetPublicIP()

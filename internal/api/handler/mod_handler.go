@@ -7,7 +7,6 @@ import (
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/mod"
 	"encoding/json"
-	"log"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -29,7 +28,11 @@ func (h *ModHandler) RegisterRoute(router *gin.RouterGroup) {
 	modGroup := router.Group("/api/mod")
 	{
 		modGroup.GET("/search", h.SearchModList)
-		modGroup.GET("/:modId", h.GetModInfo)
+		modGroup.GET("/diagnostics", h.GetModDiagnostics)
+		modGroup.GET("/updates", h.CheckModUpdates)
+		modGroup.GET("/catalog", h.GetModCatalog)
+		modGroup.POST("/catalog/:modId/install", h.InstallCatalogMod)
+		modGroup.POST("/:modId", h.GetModInfo)
 		modGroup.PUT("/:modId", h.UpdateMod)
 		modGroup.GET("", h.GetMyModList)
 		modGroup.DELETE("/:modId", h.DeleteMod)
@@ -41,6 +44,85 @@ func (h *ModHandler) RegisterRoute(router *gin.RouterGroup) {
 		modGroup.GET("/ugc/acf", h.GetUgcModAcf)
 		modGroup.DELETE("/ugc", h.DeleteUgcModFile)
 	}
+}
+
+// GetModDiagnostics 检查指定世界的模组配置问题
+// @Summary 模组诊断
+// @Description 检查 modoverrides.lua 中的重复项、缺失记录、可更新项与缺失文件
+// @Tags mod
+// @Produce json
+// @Param levelName query string true "世界 UUID"
+// @Success 200 {object} response.Response{data=mod.DiagnosticReport}
+// @Router /api/mod/diagnostics [get]
+func (h *ModHandler) GetModDiagnostics(ctx *gin.Context) {
+	clusterName := context.GetClusterName(ctx)
+	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
+	report, err := h.modService.Diagnose(clusterName, levelName)
+	if err != nil {
+		response.FailWithMessage("模组诊断失败: "+err.Error(), ctx)
+		return
+	}
+	response.OkWithData(report, ctx)
+}
+
+// GetModCatalog 获取模组目录
+// @Summary 获取模组目录
+// @Description 返回内置兼容模组目录与可选远端清单，并标记已安装/可更新状态
+// @Tags mod
+// @Produce json
+// @Param refresh query bool false "是否强制刷新远端目录"
+// @Success 200 {object} response.Response{data=mod.CatalogResult}
+// @Router /api/mod/catalog [get]
+func (h *ModHandler) GetModCatalog(ctx *gin.Context) {
+	refresh := ctx.Query("refresh") == "true" || ctx.Query("refresh") == "1"
+	result, err := h.modService.ListCatalog(ctx.Request.Context(), refresh)
+	if err != nil {
+		response.FailWithMessage("获取模组目录失败: "+err.Error(), ctx)
+		return
+	}
+	response.OkWithData(result, ctx)
+}
+
+// InstallCatalogMod 从模组目录安装
+// @Summary 从模组目录安装模组
+// @Description 根据目录中的模组 ID 走现有订阅流程安装模组
+// @Tags mod
+// @Accept json
+// @Produce json
+// @Param modId path string true "模组 ID"
+// @Success 200 {object} response.Response{data=mod.CatalogInstallResult}
+// @Router /api/mod/catalog/{modId}/install [post]
+func (h *ModHandler) InstallCatalogMod(ctx *gin.Context) {
+	clusterName := context.GetClusterName(ctx)
+	lang := ctx.DefaultQuery("lang", "zh")
+	result, err := h.modService.InstallCatalogMod(ctx.Request.Context(), clusterName, lang, ctx.Param("modId"))
+	if err != nil {
+		response.FailWithMessage("从目录安装模组失败: "+err.Error(), ctx)
+		return
+	}
+	response.OkWithData(result, ctx)
+}
+
+// CheckModUpdates 检查模组更新
+// @Summary 检查模组更新
+// @Description 对比已订阅模组与 Steam 远端元数据，标记可更新模组但不下载内容
+// @Tags mod
+// @Produce json
+// @Param lang query string false "语言" default(zh)
+// @Success 200 {object} response.Response{data=mod.ModUpdateCheck}
+// @Router /api/mod/updates [get]
+func (h *ModHandler) CheckModUpdates(ctx *gin.Context) {
+	clusterName := context.GetClusterName(ctx)
+	lang := ctx.DefaultQuery("lang", "zh")
+	result, err := h.modService.CheckModUpdates(clusterName, lang)
+	if err != nil {
+		response.FailWithMessage("检查模组更新失败: "+err.Error(), ctx)
+		return
+	}
+	response.OkWithData(result, ctx)
 }
 
 // SearchModList 搜索mod列表
@@ -280,14 +362,7 @@ func (h *ModHandler) UpdateMod(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	lang := ctx.DefaultQuery("lang", "zh")
 
-	// 删除旧数据
-	err := h.modService.DeleteMod(clusterName, modId)
-	if err != nil {
-		log.Println("删除旧模组失败:", err)
-	}
-
-	// 重新下载
-	modinfo, err := h.modService.SubscribeModByModId(clusterName, modId, lang)
+	modinfo, err := h.modService.UpdateMod(clusterName, modId, lang)
 	if err != nil {
 		response.FailWithMessage("模组更新失败: "+err.Error(), ctx)
 		return

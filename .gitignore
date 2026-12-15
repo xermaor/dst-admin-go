@@ -36,3 +36,5 @@ yarn-error.log*
 /script/py-dst-cli/data
 
 /test
+/data/dst_config
+/server

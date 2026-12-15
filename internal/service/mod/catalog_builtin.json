@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "mods": [
+    {
+      "modId": "378160973",
+      "name": "Global Positions",
+      "category": "cooperation",
+      "tags": ["map", "players"],
+      "description": "Share player positions and map pins for cooperative play."
+    },
+    {
+      "modId": "351325790",
+      "name": "Geometric Placement",
+      "category": "building",
+      "tags": ["building", "grid"],
+      "description": "Snap structures and items to a placement grid."
+    },
+    {
+      "modId": "376333686",
+      "name": "Combined Status",
+      "category": "interface",
+      "tags": ["hud", "status"],
+      "description": "Show health, hunger, sanity and other status values together."
+    },
+    {
+      "modId": "2287303119",
+      "name": "Show Me(New)",
+      "category": "interface",
+      "tags": ["hud", "items"],
+      "description": "Display additional item and player information."
+    },
+    {
+      "modId": "345692228",
+      "name": "Minimap HUD",
+      "category": "interface",
+      "tags": ["map", "hud"],
+      "description": "Adds a minimap HUD to the screen."
+    },
+    {
+      "modId": "1185229307",
+      "name": "Epic Healthbar",
+      "category": "interface",
+      "tags": ["hud", "health"],
+      "description": "Displays health bars for players and creatures."
+    }
+  ]
+}
