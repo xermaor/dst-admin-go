@@ -215,7 +215,7 @@ type WorkshopItem struct {
 }
 
 // SearchModList 搜索模组列表
-func (s *ModService) SearchModList(text string, page, size int, lang string) (*SearchResult, error) {
+func (s *ModService) SearchModList(text string, page, size int, lang, sort string) (*SearchResult, error) {
 	// 判断是否是modID搜索
 	modId, ok := isModId(text)
 	if ok {
@@ -234,10 +234,11 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 	}
 
 	// 调用 Steam API 搜索
-	urlStr := "http://api.steampowered.com/IPublishedFileService/QueryFiles/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/"
 	data := url.Values{
 		"page":             {fmt.Sprintf("%d", page)},
 		"key":              {steamAPIKey},
+		"query_type":       {fmt.Sprintf("%d", modQueryType(sort))},
 		"appid":            {"322330"},
 		"language":         {"6"},
 		"return_tags":      {"true"},
@@ -246,7 +247,7 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 		"return_vote_data": {"true"},
 		"return_children":  {"true"},
 	}
-	if lang == "zh" {
+	if strings.HasPrefix(lang, "zh") {
 		data.Set("language", "6")
 	} else {
 		data.Set("language", "")
@@ -273,43 +274,56 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 		return nil, errors.New("no response found in mod data")
 	}
 
-	modResponse := modData["response"].(map[string]interface{})
-	total := int(modResponse["total"].(float64))
-	modInfoRaw := modResponse["publishedfiledetails"].([]interface{})
+	modResponse, ok := modData["response"].(map[string]interface{})
+	if !ok {
+		return nil, errors.New("no response found in mod data")
+	}
+	total := int(searchFloat(modResponse["total"]))
+	modInfoRaw, _ := modResponse["publishedfiledetails"].([]interface{})
 
-	modList := make([]ModInfo, 0)
-	if len(modInfoRaw) > 0 {
-		for _, modInfoRaw := range modInfoRaw {
-			modInfo := modInfoRaw.(map[string]interface{})
-			img := modInfo["preview_url"].(string)
-			voteData := modInfo["vote_data"].(map[string]interface{})
-			auth := fmt.Sprintf("%v", modInfo["creator"])
-			mod := ModInfo{
-				ID:     fmt.Sprintf("%v", modInfo["publishedfileid"]),
-				Name:   fmt.Sprintf("%v", modInfo["title"]),
-				Author: auth,
-				Desc:   fmt.Sprintf("%v", modInfo["file_description"]),
-				Time:   int(modInfo["time_updated"].(float64)),
-				Sub:    int(modInfo["subscriptions"].(float64)),
-				Img:    img,
-				Vote: struct {
-					Star int `json:"star"`
-					Num  int `json:"num"`
-				}{
-					Star: int(voteData["score"].(float64)*5) + 1,
-					Num:  int(voteData["votes_up"].(float64) + voteData["votes_down"].(float64)),
-				},
-			}
-			if modInfo["num_children"].(float64) != 0 {
-				children := modInfo["children"].([]interface{})
-				child := make([]string, len(children))
-				for i, c := range children {
-					child[i] = fmt.Sprintf("%v", c.(map[string]interface{})["publishedfileid"])
-				}
-				mod.Child = child
-			}
-			modList = append(modList, mod)
+	modList := make([]ModInfo, 0, len(modInfoRaw))
+	for _, raw := range modInfoRaw {
+		modInfo, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
 		}
+		if result := searchFloat(modInfo["result"]); result != 0 && result != 1 {
+			continue
+		}
+		voteData, _ := modInfo["vote_data"].(map[string]interface{})
+		mod := ModInfo{
+			ID:     searchString(modInfo["publishedfileid"]),
+			Name:   searchString(modInfo["title"]),
+			Author: searchString(modInfo["creator"]),
+			Desc:   searchString(modInfo["file_description"]),
+			Time:   int(searchFloat(modInfo["time_updated"])),
+			Sub:    int(searchFloat(modInfo["subscriptions"])),
+			Img:    searchString(modInfo["preview_url"]),
+			Vote: struct {
+				Star int `json:"star"`
+				Num  int `json:"num"`
+			}{
+				Star: int(searchFloat(voteData["score"])*5) + 1,
+				Num:  int(searchFloat(voteData["votes_up"]) + searchFloat(voteData["votes_down"])),
+			},
+		}
+		if mod.ID == "" {
+			continue
+		}
+		if children, ok := modInfo["children"].([]interface{}); ok && len(children) > 0 {
+			child := make([]string, 0, len(children))
+			for _, c := range children {
+				childInfo, ok := c.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if id := searchString(childInfo["publishedfileid"]); id != "" {
+					child = append(child, id)
+				}
+			}
+			mod.Child = child
+		}
+		modList = append(modList, mod)
 	}
 
 	authorIDs := make([]string, 0, len(modList))
@@ -330,6 +344,44 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 		TotalPage: int(math.Ceil(float64(total) / float64(size))),
 		Data:      modList,
 	}, nil
+}
+
+// modQueryType 将前端排序类型映射为 Steam EPublishedFileQueryType。
+func modQueryType(sort string) int {
+	switch strings.ToLower(sort) {
+	case "subscribed":
+		return 9 // RankedByTotalUniqueSubscriptions
+	case "updated":
+		return 21 // RankedByLastUpdatedDate
+	case "newest":
+		return 1 // RankedByPublicationDate
+	default:
+		return 0 // RankedByVote
+	}
+}
+
+func searchString(value interface{}) string {
+	if value == nil {
+		return ""
+	}
+	if s, ok := value.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", value)
+}
+
+func searchFloat(value interface{}) float64 {
+	switch v := value.(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case json.Number:
+		f, _ := v.Float64()
+		return f
+	default:
+		return 0
+	}
 }
 
 // SubscribeModByModId 订阅并下载模组
@@ -965,7 +1017,7 @@ func (s *ModService) getVersion(tags interface{}) string {
 
 // searchModInfoByWorkshopId 通过workshopId搜索mod信息
 func (s *ModService) searchModInfoByWorkshopId(modID int) ModInfo {
-	urlStr := "http://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
 	data := url.Values{}
 	data.Set("key", steamAPIKey)
 	data.Set("language", "6")
@@ -990,31 +1042,36 @@ func (s *ModService) searchModInfoByWorkshopId(modID int) ModInfo {
 		return ModInfo{}
 	}
 
-	dataList, ok := result["response"].(map[string]interface{})["publishedfiledetails"].([]interface{})
+	response, ok := result["response"].(map[string]interface{})
+	if !ok {
+		return ModInfo{}
+	}
+	dataList, ok := response["publishedfiledetails"].([]interface{})
 	if !ok || len(dataList) == 0 {
 		return ModInfo{}
 	}
 
-	data2 := dataList[0].(map[string]interface{})
-	if data2["consumer_appid"] == nil || data2["consumer_appid"].(float64) != 322330 {
+	data2, ok := dataList[0].(map[string]interface{})
+	if !ok {
+		return ModInfo{}
+	}
+	if searchFloat(data2["consumer_appid"]) != 322330 {
 		return ModInfo{}
 	}
 
-	img := data2["preview_url"].(string)
-	auth := steamPersonaName(data2["creator"].(string))
-
-	modId := data2["publishedfileid"].(string)
-	name := data2["title"].(string)
-	description := data2["file_description"].(string)
-	img = fmt.Sprintf("%s?imw=64&imh=64&ima=fit&impolicy=Letterbox&imcolor=%%23000000&letterbox=true", img)
+	img := searchString(data2["preview_url"])
+	if img != "" {
+		img = fmt.Sprintf("%s?imw=64&imh=64&ima=fit&impolicy=Letterbox&imcolor=%%23000000&letterbox=true", img)
+	}
+	auth := steamPersonaName(searchString(data2["creator"]))
 
 	return ModInfo{
-		ID:     modId,
-		Name:   name,
+		ID:     searchString(data2["publishedfileid"]),
+		Name:   searchString(data2["title"]),
 		Author: auth,
-		Desc:   description,
-		Time:   int(data2["time_updated"].(float64)),
-		Sub:    int(data2["subscriptions"].(float64)),
+		Desc:   searchString(data2["file_description"]),
+		Time:   int(searchFloat(data2["time_updated"])),
+		Sub:    int(searchFloat(data2["subscriptions"])),
 		Img:    img,
 	}
 }

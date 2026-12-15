@@ -53,6 +53,7 @@ func (h *ModHandler) RegisterRoute(router *gin.RouterGroup) {
 // @Param page query int false "页码" default(1)
 // @Param size query int false "每页数量" default(10)
 // @Param lang query string false "语言" default(zh)
+// @Param sort query string false "排序: hot, subscribed, updated, newest" default(hot)
 // @Success 200 {object} response.Response{}
 // @Router /api/mod/search [get]
 func (h *ModHandler) SearchModList(ctx *gin.Context) {
@@ -60,8 +61,9 @@ func (h *ModHandler) SearchModList(ctx *gin.Context) {
 	page, _ := strconv.Atoi(ctx.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(ctx.DefaultQuery("size", "10"))
 	lang := ctx.DefaultQuery("lang", "zh")
+	sort := ctx.DefaultQuery("sort", "hot")
 
-	data, err := h.modService.SearchModList(text, page, size, lang)
+	data, err := h.modService.SearchModList(text, page, size, lang, sort)
 	if err != nil {
 		response.FailWithMessage("搜索mod失败: "+err.Error(), ctx)
 		return
