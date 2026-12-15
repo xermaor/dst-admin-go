@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -215,7 +216,13 @@ type WorkshopItem struct {
 }
 
 // SearchModList 搜索模组列表
-func (s *ModService) SearchModList(text string, page, size int, lang, sort string) (*SearchResult, error) {
+func (s *ModService) SearchModList(text string, page, size int, lang, sortBy string) (*SearchResult, error) {
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 10
+	}
 	// 判断是否是modID搜索
 	modId, ok := isModId(text)
 	if ok {
@@ -233,97 +240,115 @@ func (s *ModService) SearchModList(text string, page, size int, lang, sort strin
 		}, nil
 	}
 
-	// 调用 Steam API 搜索
-	urlStr := "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/"
-	data := url.Values{
-		"page":             {fmt.Sprintf("%d", page)},
+	sortBy = strings.ToLower(sortBy)
+	baseParams := url.Values{
 		"key":              {steamAPIKey},
-		"query_type":       {fmt.Sprintf("%d", modQueryType(sort))},
 		"appid":            {"322330"},
 		"language":         {"6"},
 		"return_tags":      {"true"},
-		"numperpage":       {fmt.Sprintf("%d", size)},
 		"search_text":      {text},
 		"return_vote_data": {"true"},
 		"return_children":  {"true"},
 	}
 	if strings.HasPrefix(lang, "zh") {
-		data.Set("language", "6")
+		baseParams.Set("language", "6")
 	} else {
-		data.Set("language", "")
-	}
-	urlStr = urlStr + "?" + data.Encode()
-
-	var modData map[string]interface{}
-	for i := 0; i < 2; i++ {
-		resp, err := http.Get(urlStr)
-		if err != nil {
-			return nil, fmt.Errorf("搜索mod失败: %w", err)
-		}
-		defer resp.Body.Close()
-		err = json.NewDecoder(resp.Body).Decode(&modData)
-		if err != nil {
-			return nil, fmt.Errorf("解析mod数据失败: %w", err)
-		}
-		if modData["response"] != nil {
-			break
-		}
+		baseParams.Set("language", "")
 	}
 
-	if modData["response"] == nil {
-		return nil, errors.New("no response found in mod data")
-	}
-
-	modResponse, ok := modData["response"].(map[string]interface{})
-	if !ok {
-		return nil, errors.New("no response found in mod data")
-	}
-	total := int(searchFloat(modResponse["total"]))
-	modInfoRaw, _ := modResponse["publishedfiledetails"].([]interface{})
-
-	modList := make([]ModInfo, 0, len(modInfoRaw))
-	for _, raw := range modInfoRaw {
-		modInfo, ok := raw.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if result := searchFloat(modInfo["result"]); result != 0 && result != 1 {
-			continue
-		}
-		voteData, _ := modInfo["vote_data"].(map[string]interface{})
-		mod := ModInfo{
-			ID:     searchString(modInfo["publishedfileid"]),
-			Name:   searchString(modInfo["title"]),
-			Author: searchString(modInfo["creator"]),
-			Desc:   searchString(modInfo["file_description"]),
-			Time:   int(searchFloat(modInfo["time_updated"])),
-			Sub:    int(searchFloat(modInfo["subscriptions"])),
-			Img:    searchString(modInfo["preview_url"]),
-			Vote: struct {
-				Star int `json:"star"`
-				Num  int `json:"num"`
-			}{
-				Star: int(searchFloat(voteData["score"])*5) + 1,
-				Num:  int(searchFloat(voteData["votes_up"]) + searchFloat(voteData["votes_down"])),
-			},
-		}
-		if mod.ID == "" {
-			continue
-		}
-		if children, ok := modInfo["children"].([]interface{}); ok && len(children) > 0 {
-			child := make([]string, 0, len(children))
-			for _, c := range children {
-				childInfo, ok := c.(map[string]interface{})
+	total := 0
+	var modList []ModInfo
+	if strings.TrimSpace(text) != "" && sortBy != "" && sortBy != "hot" && sortBy != "relevance" {
+		// Steam 的订阅/更新/最新排序会忽略搜索词排名，这里先按文本搜索取候选集再在本地排序。
+		baseParams.Set("query_type", "12")
+		baseParams.Set("numperpage", "100")
+		seen := make(map[string]bool)
+		rawItems := make([]map[string]interface{}, 0)
+		for p := 1; p <= 3; p++ {
+			baseParams.Set("page", strconv.Itoa(p))
+			modResponse, err := fetchSteamQueryFiles(baseParams)
+			if err != nil {
+				return nil, err
+			}
+			if p == 1 {
+				total = int(searchFloat(modResponse["total"]))
+			}
+			rawList, _ := modResponse["publishedfiledetails"].([]interface{})
+			for _, raw := range rawList {
+				item, ok := raw.(map[string]interface{})
 				if !ok {
 					continue
 				}
-				if id := searchString(childInfo["publishedfileid"]); id != "" {
-					child = append(child, id)
+				if result := searchFloat(item["result"]); result != 0 && result != 1 {
+					continue
 				}
+				id := searchString(item["publishedfileid"])
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				rawItems = append(rawItems, item)
 			}
-			mod.Child = child
+			if len(rawList) < 100 || (total > 0 && len(rawItems) >= total) {
+				break
+			}
 		}
-		modList = append(modList, mod)
+		sort.SliceStable(rawItems, func(i, j int) bool {
+			switch sortBy {
+			case "subscribed":
+				return searchFloat(rawItems[i]["subscriptions"]) > searchFloat(rawItems[j]["subscriptions"])
+			case "updated":
+				return searchFloat(rawItems[i]["time_updated"]) > searchFloat(rawItems[j]["time_updated"])
+			case "newest":
+				left := searchFloat(rawItems[i]["time_created"])
+				right := searchFloat(rawItems[j]["time_created"])
+				if left == right {
+					return searchFloat(rawItems[i]["time_updated"]) > searchFloat(rawItems[j]["time_updated"])
+				}
+				return left > right
+			default:
+				return false
+			}
+		})
+		total = len(rawItems)
+		from := (page - 1) * size
+		if from > total {
+			from = total
+		}
+		to := from + size
+		if to > total {
+			to = total
+		}
+		rawItems = rawItems[from:to]
+		modList = make([]ModInfo, 0, len(rawItems))
+		for _, item := range rawItems {
+			if mod, ok := parseSteamModInfo(item); ok {
+				modList = append(modList, mod)
+			}
+		}
+	} else {
+		baseParams.Set("query_type", strconv.Itoa(modQueryType(sortBy)))
+		baseParams.Set("numperpage", strconv.Itoa(size))
+		baseParams.Set("page", strconv.Itoa(page))
+		modResponse, err := fetchSteamQueryFiles(baseParams)
+		if err != nil {
+			return nil, err
+		}
+		total = int(searchFloat(modResponse["total"]))
+		rawList, _ := modResponse["publishedfiledetails"].([]interface{})
+		modList = make([]ModInfo, 0, len(rawList))
+		for _, raw := range rawList {
+			item, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if result := searchFloat(item["result"]); result != 0 && result != 1 {
+				continue
+			}
+			if mod, ok := parseSteamModInfo(item); ok {
+				modList = append(modList, mod)
+			}
+		}
 	}
 
 	authorIDs := make([]string, 0, len(modList))
@@ -344,6 +369,67 @@ func (s *ModService) SearchModList(text string, page, size int, lang, sort strin
 		TotalPage: int(math.Ceil(float64(total) / float64(size))),
 		Data:      modList,
 	}, nil
+}
+
+func fetchSteamQueryFiles(params url.Values) (map[string]interface{}, error) {
+	urlStr := "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/?" + params.Encode()
+	var lastErr error
+	for i := 0; i < 2; i++ {
+		resp, err := http.Get(urlStr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var modData map[string]interface{}
+		err = json.NewDecoder(resp.Body).Decode(&modData)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if modResponse, ok := modData["response"].(map[string]interface{}); ok {
+			return modResponse, nil
+		}
+		lastErr = errors.New("no response found in mod data")
+	}
+	return nil, fmt.Errorf("搜索mod失败: %w", lastErr)
+}
+
+func parseSteamModInfo(modInfo map[string]interface{}) (ModInfo, bool) {
+	voteData, _ := modInfo["vote_data"].(map[string]interface{})
+	mod := ModInfo{
+		ID:     searchString(modInfo["publishedfileid"]),
+		Name:   searchString(modInfo["title"]),
+		Author: searchString(modInfo["creator"]),
+		Desc:   searchString(modInfo["file_description"]),
+		Time:   int(searchFloat(modInfo["time_updated"])),
+		Sub:    int(searchFloat(modInfo["subscriptions"])),
+		Img:    searchString(modInfo["preview_url"]),
+		Vote: struct {
+			Star int `json:"star"`
+			Num  int `json:"num"`
+		}{
+			Star: int(searchFloat(voteData["score"])*5) + 1,
+			Num:  int(searchFloat(voteData["votes_up"]) + searchFloat(voteData["votes_down"])),
+		},
+	}
+	if mod.ID == "" {
+		return ModInfo{}, false
+	}
+	if children, ok := modInfo["children"].([]interface{}); ok && len(children) > 0 {
+		child := make([]string, 0, len(children))
+		for _, c := range children {
+			childInfo, ok := c.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if id := searchString(childInfo["publishedfileid"]); id != "" {
+				child = append(child, id)
+			}
+		}
+		mod.Child = child
+	}
+	return mod, true
 }
 
 // modQueryType 将前端排序类型映射为 Steam EPublishedFileQueryType。
