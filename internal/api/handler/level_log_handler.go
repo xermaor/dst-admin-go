@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"dst-admin-go/internal/config"
 	clusterContext "dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +34,80 @@ func (h *LevelLogHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/game/log/stream", h.Stream)
 	router.GET("/api/game/level/server/log", h.GetServerLog)
 	router.GET("/api/game/level/server/download", h.DownloadServerLog)
+	router.GET("/api/game/dst-admin-go/log", h.GetPanelLog)
+	router.GET("/api/game/dst-admin-go/log/download", h.DownloadPanelLog)
+}
+
+func panelLogPath() string {
+	if fileUtils.Exists("dst-admin-go.log") {
+		return "dst-admin-go.log"
+	}
+	if config.Cfg != nil && config.Cfg.DataDir != "" {
+		candidate := filepath.Join(config.Cfg.DataDir, "dst-admin-go.log")
+		if fileUtils.Exists(candidate) {
+			return candidate
+		}
+	}
+	return "dst-admin-go.log"
+}
+
+// GetPanelLog 获取面板运行日志
+// @Summary 获取面板运行日志
+// @Description 反向读取面板日志文件 dst-admin-go.log 的最近若干行（最新在前）
+// @Tags log
+// @Produce json
+// @Param lines query int false "返回日志行数，默认 100"
+// @Success 200 {object} response.Response{data=[]string}
+// @Router /api/game/dst-admin-go/log [get]
+func (h *LevelLogHandler) GetPanelLog(ctx *gin.Context) {
+	lineCount := 100
+	if raw := ctx.DefaultQuery("lines", "100"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "lines 必须为正整数"})
+			return
+		}
+		lineCount = n
+	}
+	if lineCount > 5000 {
+		lineCount = 5000
+	}
+
+	path := panelLogPath()
+	if !fileUtils.Exists(path) {
+		response.OkWithData([]string{}, ctx)
+		return
+	}
+	lines, err := fileUtils.ReverseRead(path, uint(lineCount))
+	if err != nil {
+		response.FailWithMessage("读取面板日志失败: "+err.Error(), ctx)
+		return
+	}
+	for len(lines) > 0 && lines[0] == "" {
+		lines = lines[1:]
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	response.OkWithData(lines, ctx)
+}
+
+// DownloadPanelLog 下载面板运行日志
+// @Summary 下载面板运行日志
+// @Description 下载完整的面板日志文件 dst-admin-go.log
+// @Tags log
+// @Produce application/octet-stream
+// @Success 200 {file} file "面板日志文件"
+// @Router /api/game/dst-admin-go/log/download [get]
+func (h *LevelLogHandler) DownloadPanelLog(ctx *gin.Context) {
+	path := panelLogPath()
+	if !fileUtils.Exists(path) {
+		ctx.JSON(http.StatusNotFound, response.Response{Code: http.StatusNotFound, Msg: "面板日志文件不存在: " + path})
+		return
+	}
+	ctx.Header("Content-Type", "application/octet-stream")
+	ctx.Header("Content-Disposition", "attachment; filename=dst-admin-go.log")
+	ctx.File(path)
 }
 
 // Stream 服务器日志流

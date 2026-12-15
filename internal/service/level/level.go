@@ -8,6 +8,7 @@ import (
 	"dst-admin-go/internal/service/game"
 	"dst-admin-go/internal/service/gameConfig"
 	"dst-admin-go/internal/service/levelConfig"
+	"errors"
 	"log"
 	"path/filepath"
 	"strconv"
@@ -244,6 +245,31 @@ func (l *LevelService) CreateLevel(clusterName string, level *levelConfig.LevelI
 	}
 	level.Uuid = uuid
 	return nil
+}
+
+// CleanLevel 清理世界的存档会话文件（save/session），保留世界配置与端口设置。
+func (l *LevelService) CleanLevel(clusterName, levelName string) error {
+	exists := false
+	for _, item := range l.GetLevelList(clusterName) {
+		if item.Uuid == levelName {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		return errors.New("世界不存在: " + levelName)
+	}
+
+	status, err := l.gameProcess.Status(clusterName, levelName)
+	if err == nil && status {
+		return errors.New("请先停止该世界再清理存档")
+	}
+
+	sessionPath := filepath.Join(l.resolver.LevelPath(clusterName, levelName), "save", "session")
+	if !fileUtils.Exists(sessionPath) {
+		return nil
+	}
+	return fileUtils.DeleteDir(sessionPath)
 }
 
 // DeleteLevel 删除关卡

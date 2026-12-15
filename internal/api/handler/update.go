@@ -22,6 +22,7 @@ func NewUpdateHandler(update update.Update) *UpdateHandler {
 
 func (h *UpdateHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/game/update", h.Update)
+	router.POST("/api/game/update", h.Update)
 }
 
 // Update 生成 swagger 文档注释

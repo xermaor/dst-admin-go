@@ -6,6 +6,7 @@ import (
 	"dst-admin-go/internal/config"
 	"dst-admin-go/internal/middleware"
 	"dst-admin-go/internal/service/archive"
+	"dst-admin-go/internal/service/autoCheck"
 	"dst-admin-go/internal/service/backup"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/dstMap"
@@ -21,6 +22,7 @@ import (
 	"dst-admin-go/internal/service/player"
 	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/update"
+	"dst-admin-go/internal/service/webLink"
 	"net/http"
 	"time"
 
@@ -136,6 +138,8 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 	gameArchiveService := gameArchive.NewGameArchive(gameConfigService, levelService, resolverService, patchService)
 	modService := mod.NewModService(db, dstConfigService, resolverService)
 	scheduleService := schedule.NewScheduleService(db, gameProcess, backupService, updateService, dstConfigService)
+	autoCheckService := autoCheck.NewService(db, levelService)
+	webLinkService := webLink.NewService(db)
 
 	dstMapGenerator := dstMap.NewDSTMapGenerator()
 
@@ -185,5 +189,7 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 	modHandler.RegisterRoute(router)
 	scheduleHandler.RegisterRoute(router)
 	handler.NewFlPatchHandler(patchService).RegisterRoute(router)
+	handler.NewAutoCheckHandler(autoCheckService).RegisterRoute(router)
+	handler.NewWebLinkHandler(webLinkService).RegisterRoute(router)
 
 }

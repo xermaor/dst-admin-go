@@ -25,6 +25,8 @@ func (p *GameConfigHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.POST("/api/game/8level/clusterIni", p.SaveClusterIni)
 	router.GET("/api/game/8level/adminilist", p.GetAdminList)
 	router.POST("/api/game/8level/adminilist", p.SaveAdminList)
+	router.GET("/api/game/8level/adminlist", p.GetAdminList)
+	router.POST("/api/game/8level/adminlist", p.SaveAdminList)
 	router.GET("/api/game/8level/blacklist", p.GetBlackList)
 	router.POST("/api/game/8level/blacklist", p.SaveBlackList)
 	router.GET("/api/game/8level/whitelist", p.GetWhithList)

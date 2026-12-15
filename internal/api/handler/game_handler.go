@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,14 +51,55 @@ func NewGameHandler(process game.Process, levelService *level.LevelService, game
 }
 
 func (p *GameHandler) RegisterRoute(router *gin.RouterGroup) {
-	router.GET("/api/game/8level/start", p.Start, middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils))
+	startChain := []gin.HandlerFunc{middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils), p.Start}
+	router.GET("/api/game/8level/start", startChain...)
+	router.POST("/api/game/8level/start", startChain...)
 	router.GET("/api/game/8level/stop", p.Stop)
-	router.GET("/api/game/8level/start/all", p.StartAll, middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils))
+	router.POST("/api/game/8level/stop", p.Stop)
+	router.GET("/api/game/8level/start/all", startChain...)
+	router.POST("/api/game/8level/start/all", middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils), p.StartAll)
 	router.GET("/api/game/8level/stop/all", p.StopAll)
+	router.POST("/api/game/8level/stop/all", p.StopAll)
 	router.POST("/api/game/8level/command", p.Command)
 	router.GET("/api/game/8level/status", p.Status)
 	router.GET("/api/game/archive", p.GameArchive)
 	router.GET("/api/game/system/info/stream", p.SystemInfoStream)
+	router.GET("/api/game/clean/level", p.CleanLevel)
+	router.POST("/api/game/clean/level", p.CleanLevel)
+}
+
+// CleanLevel 清理指定世界的存档会话
+// @Summary 清理世界存档会话
+// @Description 删除指定世界 save/session 目录，世界必须处于停止状态
+// @Tags game
+// @Accept json
+// @Produce json
+// @Param level query string true "世界 UUID，可重复传入清理多个世界"
+// @Success 200 {object} response.Response
+// @Router /api/game/clean/level [get]
+func (p *GameHandler) CleanLevel(ctx *gin.Context) {
+	clusterName := context.GetClusterName(ctx)
+	levels := ctx.QueryArray("level")
+	if len(levels) == 0 {
+		if single := ctx.Query("levelName"); single != "" {
+			levels = append(levels, single)
+		}
+	}
+	if len(levels) == 0 {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "level 参数不能为空"})
+		return
+	}
+	for _, levelName := range levels {
+		if levelName == "" || levelName == "." || strings.Contains(levelName, "..") || !isValidLevelName(levelName) {
+			ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "无效的世界名称"})
+			return
+		}
+		if err := p.level.CleanLevel(clusterName, levelName); err != nil {
+			response.FailWithMessage("清理世界失败: "+err.Error(), ctx)
+			return
+		}
+	}
+	response.OkWithMessage("清理成功", ctx)
 }
 
 // Stop 停止世界 swagger 注释
