@@ -26,13 +26,13 @@ docker pull ghcr.io/<owner>/dst-admin-go:latest
 
 ## 手动构建
 
-在项目根目录放置前端仓库 `web/` 后，执行以下命令即可完成前端构建、Linux/amd64 后端编译和 Docker 镜像构建：
+在项目根目录放置前端仓库 `dst-manage-web/`（兼容 `web/`，或用 `DST_ADMIN_WEB_DIR` 指定路径）后，执行以下命令即可完成前端构建、Linux/amd64 后端编译和 Docker 镜像构建：
 
 ```bash
 bash scripts/docker/docker_build.sh 1.6.1
 ```
 
-脚本只使用项目根目录的本地 `web/` 前端代码，运行 `pnpm update` 更新全部依赖、`pnpm install --frozen-lockfile` 安装锁定依赖，再执行 `pnpm run build`。随后编译 Go 后端，并把 `web/dist`、`static`、配置和二进制完整复制到临时 Docker context，避免 `COPY dist /app/dist` 找不到目录。脚本只构建本地镜像 `dst-admin-go:<version_tag>`，不执行推送。运行前需安装 Go、pnpm、Docker。
+脚本只使用项目根目录的本地 `dst-manage-web/`（或 `web/`）前端代码，运行 `pnpm update` 更新全部依赖、`pnpm install --frozen-lockfile` 安装锁定依赖，再执行 `pnpm run build`。随后编译 Go 后端，并把前端 `dist`、`static`、配置和二进制完整复制到临时 Docker context，避免 `COPY dist /app/dist` 找不到目录。脚本只构建本地镜像 `dst-admin-go:<version_tag>`，不执行推送。运行前需安装 Go、pnpm、Docker。
 
 ### Compose 启动
 

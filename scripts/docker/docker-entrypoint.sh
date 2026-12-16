@@ -67,6 +67,3 @@ install_game_dependencies() {
 install_game_dependencies &
 cd /app
 exec ./dst-admin-go
-
-
-exec ./dst-admin-go

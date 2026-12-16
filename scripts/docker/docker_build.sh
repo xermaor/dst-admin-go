@@ -12,12 +12,22 @@ for command in go pnpm docker; do
     command -v "$command" >/dev/null || { echo "未找到命令: $command" >&2; exit 1; }
 done
 
-# 前端必须预先放在项目根目录 web/，脚本只负责构建本地代码。
-if [[ ! -d "$PROJECT_ROOT/web" ]]; then
-    echo "缺少前端目录: $PROJECT_ROOT/web" >&2
+# 前端目录：优先使用 DST_ADMIN_WEB_DIR 指定的路径，否则使用项目里的
+# dst-manage-web/，并兼容 CI 习惯的 web/ 目录。
+WEB_DIR="${DST_ADMIN_WEB_DIR:-}"
+if [[ -z "$WEB_DIR" ]]; then
+    for candidate in "$PROJECT_ROOT/dst-manage-web" "$PROJECT_ROOT/web"; do
+        if [[ -d "$candidate" ]]; then
+            WEB_DIR="$candidate"
+            break
+        fi
+    done
+fi
+if [[ -z "$WEB_DIR" || ! -d "$WEB_DIR" ]]; then
+    echo "缺少前端目录: $PROJECT_ROOT/dst-manage-web（或 $PROJECT_ROOT/web）" >&2
     exit 1
 fi
-WEB_DIR="$PROJECT_ROOT/web"
+WEB_DIR="$(cd -- "$WEB_DIR" && pwd)"
 echo "使用本地前端目录 $WEB_DIR"
 
 echo "更新并构建前端依赖..."
@@ -36,20 +46,29 @@ copy_dir() {
     cp -a "$source" "$BUILD_CONTEXT/$name"
 }
 
+# Windows 下 core.autocrlf=true 会把脚本和 Dockerfile 检出为 CRLF，
+# 直接 COPY 进镜像后 entrypoint 的 shebang 会变成 /bin/bash\r 导致容器
+# 启动失败（8082 不监听）。写入构建上下文时统一规范为 LF。
+stage_text_file() {
+    local src="$1" dest="$2"
+    tr -d '\r' < "$src" > "$dest"
+}
+
 cd "$PROJECT_ROOT"
 echo "编译 Linux/amd64 后端..."
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$BUILD_CONTEXT/dst-admin-go" ./cmd/server
-cp -a "$PROJECT_ROOT/config.yml" "$BUILD_CONTEXT/config.yml"
-if [[ ! -d "$WEB_DIR/dist" ]]; then
-    echo "前端构建未生成目录: $WEB_DIR/dist" >&2
+stage_text_file "$PROJECT_ROOT/config.yml" "$BUILD_CONTEXT/config.yml"
+if [[ ! -f "$WEB_DIR/dist/index.html" ]]; then
+    echo "前端构建未生成入口文件: $WEB_DIR/dist/index.html" >&2
     exit 1
 fi
 cp -a "$WEB_DIR/dist" "$BUILD_CONTEXT/dist"
 copy_dir static
-cp -a "$SCRIPT_DIR/Dockerfile" "$BUILD_CONTEXT/Dockerfile"
-cp -a "$SCRIPT_DIR/docker-entrypoint.sh" "$BUILD_CONTEXT/docker-entrypoint.sh"
-cp -a "$SCRIPT_DIR/docker_dst_config" "$BUILD_CONTEXT/docker_dst_config"
- 
+stage_text_file "$SCRIPT_DIR/Dockerfile" "$BUILD_CONTEXT/Dockerfile"
+stage_text_file "$SCRIPT_DIR/docker-entrypoint.sh" "$BUILD_CONTEXT/docker-entrypoint.sh"
+chmod 755 "$BUILD_CONTEXT/docker-entrypoint.sh"
+stage_text_file "$SCRIPT_DIR/docker_dst_config" "$BUILD_CONTEXT/docker_dst_config"
+
 echo "构建镜像 $IMAGE..."
 docker build \
     --build-arg "BAKE_GAME_SERVER=${BAKE_GAME_SERVER:-false}" \

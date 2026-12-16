@@ -1,0 +1,6 @@
+# Keep Linux shell scripts and Docker build files LF-only even on Windows
+# checkouts with core.autocrlf=true.
+*.sh text eol=lf
+Dockerfile text eol=lf
+scripts/docker/docker_dst_config text eol=lf
+scripts/docker-build-mac/docker_dst_config text eol=lf
