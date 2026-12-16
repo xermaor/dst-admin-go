@@ -250,7 +250,8 @@ func TestStoreAvailable(t *testing.T) {
 	for _, rel := range got {
 		ids = append(ids, rel.ID)
 	}
-	want := []string{upstreamNewID, cachedSHA, compatNewID, bundledID}
+	embeddedUpstreamID := "ffcd56105b119d152264def40e3236f778ca9b1b86077b19f56f24b8dfd8cb21"
+	want := []string{upstreamNewID, cachedSHA, embeddedUpstreamID, compatNewID, bundledID}
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Fatalf("Available order = %v, want %v", ids, want)
 	}
@@ -260,7 +261,7 @@ func TestStoreAvailable(t *testing.T) {
 	if got[0].Version != "3.10.0" || got[0].SourceURL != "https://example.com/a.zip" {
 		t.Fatalf("unexpected extra release: %+v", got[0])
 	}
-	if again := store.AvailableWithBundled(); len(again) != 2 {
+	if again := store.AvailableWithBundled(); len(again) != 3 {
 		t.Fatalf("AvailableWithBundled = %+v", again)
 	}
 }

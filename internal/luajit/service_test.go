@@ -3,13 +3,17 @@ package luajit
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,6 +301,50 @@ func TestServiceInstallStatusAndUninstall(t *testing.T) {
 	}
 }
 
+func TestServiceImportURLTrustedUpstreamUsesProxyFallback(t *testing.T) {
+	env := newLuaJitTestEnv(t)
+	zipData, rel := packageForVersion(t, "3.4.3")
+	rel.Channel = ChannelUpstream
+	rel.Revision = "v3.4.3"
+	var directCount, proxyCount atomic.Int32
+	direct := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directCount.Add(1)
+		http.Error(w, "blocked", http.StatusBadGateway)
+	}))
+	defer direct.Close()
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCount.Add(1)
+		_, _ = w.Write(zipData)
+	}))
+	defer proxy.Close()
+	rel.SourceURL = direct.URL + "/v3.4.3/" + upstreamAssetName
+	if err := SaveUpstreamCache(env.store.cacheDir, rel); err != nil {
+		t.Fatalf("SaveUpstreamCache: %v", err)
+	}
+	upstream := NewUpstreamClient("auto")
+	upstream.HTTPClient = &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}}
+	upstream.DownloadBaseURL = direct.URL
+	upstream.proxyDownloadBase = proxy.URL + "/"
+	env.svc.SetUpstreamClient(upstream)
+
+	job, err := env.svc.ImportURL(context.Background(), rel.SourceURL, rel.SHA256, "admin", "req-upstream-proxy")
+	if err != nil {
+		t.Fatalf("ImportURL: %v", err)
+	}
+	finished := requireLuaJitJobSucceeded(t, env.jobs, job.ID)
+	if finished.Progress != 100 {
+		t.Fatalf("progress = %d, want 100", finished.Progress)
+	}
+	if _, ok := env.store.Path(rel.SHA256); !ok {
+		t.Fatal("downloaded upstream package was not cached")
+	}
+	if directCount.Load() != 1 || proxyCount.Load() != 1 {
+		t.Fatalf("direct=%d proxy=%d, want 1/1", directCount.Load(), proxyCount.Load())
+	}
+}
+
 func TestServiceInstallRunningAndLeasePreconditions(t *testing.T) {
 	env := newLuaJitTestEnv(t)
 	ctx := context.Background()
@@ -381,7 +429,7 @@ func TestServiceCatalogStatusUnsupportedAndUpload(t *testing.T) {
 	if !strings.Contains(inst.Reason, "测试平台不支持") {
 		t.Fatalf("installation reason = %q", inst.Reason)
 	}
-	if len(catalog.Releases) != 1 || catalog.Releases[0].ID != uploaded.ID {
+	if len(catalog.Releases) != 2 || catalog.Releases[0].ID != uploaded.ID {
 		t.Fatalf("unexpected releases: %+v", catalog.Releases)
 	}
 	if catalog.RecommendedID != uploaded.ID || !catalog.Cached {

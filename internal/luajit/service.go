@@ -656,7 +656,7 @@ func (s *Service) ImportURL(ctx context.Context, rawURL, expectedSHA, actor, req
 		timeoutCtx, cancel := context.WithTimeout(taskCtx, luajitJobTimeout)
 		defer cancel()
 		s.updateProgress(timeoutCtx, job.ID, "prepare", 5, "准备下载安装包", -1, -1)
-		rel, downloadErr := s.store.ImportURLWithProgress(timeoutCtx, rawURL, expectedSHA, nil, func(current, total int64) {
+		progress := func(current, total int64) {
 			percent := 5
 			if total > 0 {
 				percent = 5 + int(current*15/total)
@@ -665,7 +665,22 @@ func (s *Service) ImportURL(ctx context.Context, rawURL, expectedSHA, actor, req
 				}
 			}
 			s.updateProgress(timeoutCtx, job.ID, "download", percent, "下载安装包", current, total)
-		})
+		}
+		var rel Release
+		var downloadErr error
+		trustedUpstream := false
+		if s.upstream != nil {
+			for _, candidate := range s.store.Available() {
+				if candidate.Channel == ChannelUpstream && candidate.SHA256 == expectedSHA && candidate.SourceURL == rawURL {
+					rel, downloadErr = s.upstream.DownloadReleaseWithProgress(timeoutCtx, candidate, s.store, progress)
+					trustedUpstream = true
+					break
+				}
+			}
+		}
+		if !trustedUpstream {
+			rel, downloadErr = s.store.ImportURLWithProgress(timeoutCtx, rawURL, expectedSHA, nil, progress)
+		}
 		if downloadErr != nil {
 			appErr := luajitJobError(downloadErr, errCodeDownloadFailed)
 			s.recordAudit(context.Background(), actor, downloadKind, expectedSHA, rawURL, "failed", appErr.ErrorCode, requestID)

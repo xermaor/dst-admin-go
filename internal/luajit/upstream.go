@@ -232,7 +232,7 @@ func SaveUpstreamCache(dir string, rel Release) error {
 	return nil
 }
 
-func (c *UpstreamClient) downloadFrom(ctx context.Context, endpoint string, rel Release, store *Store, existed bool) (Release, error) {
+func (c *UpstreamClient) downloadFrom(ctx context.Context, endpoint string, rel Release, store *Store, existed bool, onBytes func(current, total int64)) (Release, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return Release{}, fmt.Errorf("%w: build download request: %v", ErrInvalidPackage, err)
@@ -252,7 +252,15 @@ func (c *UpstreamClient) downloadFrom(ctx context.Context, endpoint string, rel 
 	if rel.Size > 0 && resp.ContentLength >= 0 && resp.ContentLength != rel.Size {
 		return Release{}, fmt.Errorf("%w: content length %d does not match expected %d", ErrInvalidPackage, resp.ContentLength, rel.Size)
 	}
-	saved, saveErr := store.Save(ctx, io.LimitReader(resp.Body, MaxArchiveBytes+1), rel.SHA256)
+	body := io.Reader(resp.Body)
+	if onBytes != nil {
+		total := resp.ContentLength
+		if total < 0 {
+			total = 0
+		}
+		body = &progressReader{r: resp.Body, total: total, onBytes: onBytes}
+	}
+	saved, saveErr := store.Save(ctx, io.LimitReader(body, MaxArchiveBytes+1), rel.SHA256)
 	if saveErr != nil {
 		return Release{}, saveErr
 	}
@@ -285,6 +293,12 @@ func (c *UpstreamClient) downloadFrom(ctx context.Context, endpoint string, rel 
 // DownloadRelease downloads a trusted upstream release into store, verifying
 // its expected SHA-256. Proxying is restricted to the trusted upstream base.
 func (c *UpstreamClient) DownloadRelease(ctx context.Context, rel Release, store *Store) (Release, error) {
+	return c.DownloadReleaseWithProgress(ctx, rel, store, nil)
+}
+
+// DownloadReleaseWithProgress behaves like DownloadRelease and reports
+// downloaded byte counts for job progress.
+func (c *UpstreamClient) DownloadReleaseWithProgress(ctx context.Context, rel Release, store *Store, onBytes func(current, total int64)) (Release, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -306,14 +320,14 @@ func (c *UpstreamClient) DownloadRelease(ctx context.Context, rel Release, store
 		existed = true
 	}
 	downloadDirect := func() (Release, error) {
-		return c.downloadFrom(ctx, rel.SourceURL, rel, store, existed)
+		return c.downloadFrom(ctx, rel.SourceURL, rel, store, existed, onBytes)
 	}
 	downloadProxy := func() (Release, error) {
 		proxyURL, err := joinProxyURL(c.proxyDownload(), rel.SourceURL)
 		if err != nil {
 			return Release{}, err
 		}
-		return c.downloadFrom(ctx, proxyURL, rel, store, existed)
+		return c.downloadFrom(ctx, proxyURL, rel, store, existed, onBytes)
 	}
 
 	switch c.mode() {
