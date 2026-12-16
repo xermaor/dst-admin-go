@@ -76,14 +76,55 @@ func ldconfigHas(libs map[string]string, soname string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+// expandELFRunpaths expands colon-separated ELF RUNPATH/RPATH entries relative
+// to the ELF file's directory ($ORIGIN). Empty and malformed entries are ignored.
+func expandELFRunpaths(entries []string, origin string) []string {
+	var dirs []string
+	for _, entry := range entries {
+		for _, part := range strings.Split(entry, ":") {
+			part = strings.TrimSpace(part)
+			if part == "" || strings.ContainsRune(part, 0) {
+				continue
+			}
+			part = strings.ReplaceAll(part, "${ORIGIN}", origin)
+			part = strings.ReplaceAll(part, "$ORIGIN", origin)
+			if !filepath.IsAbs(part) {
+				part = filepath.Join(origin, part)
+			}
+			dirs = append(dirs, filepath.Clean(part))
+		}
+	}
+	return dirs
+}
+
 // CheckDependencies statically inspects DT_NEEDED entries of the package's
 // shared objects and verifies each dependency can be resolved on this host.
+// Package-shipped libraries (package root and ELF RUNPATH/RPATH directories)
+// count as resolved in addition to host libraries.
 // Package code is never loaded or executed.
 func CheckDependencies(extractedRoot string) (missing []string, err error) {
+	return CheckDependenciesWithDirs(extractedRoot)
+}
+
+// CheckDependenciesWithDirs is CheckDependencies with extra host library
+// directories (for example the DST installation's own lib64).
+func CheckDependenciesWithDirs(extractedRoot string, extraDirs ...string) (missing []string, err error) {
 	if runtime.GOOS != "linux" {
 		return nil, fmt.Errorf("%w: LuaJIT2 packages require Linux x86-64", ErrUnsupported)
 	}
 	needed := make(map[string]struct{})
+	packageDirs := []string{filepath.Clean(extractedRoot)}
+	seenDirs := map[string]struct{}{packageDirs[0]: {}}
+	addPkgDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		if _, ok := seenDirs[dir]; ok {
+			return
+		}
+		seenDirs[dir] = struct{}{}
+		packageDirs = append(packageDirs, dir)
+	}
 	for _, relPath := range elfFiles {
 		filePath := filepath.Join(extractedRoot, filepath.FromSlash(relPath))
 		f, err := elf.Open(filePath)
@@ -91,6 +132,11 @@ func CheckDependencies(extractedRoot string) (missing []string, err error) {
 			return nil, fmt.Errorf("%w: open %s: %v", ErrInvalidPackage, relPath, err)
 		}
 		libs, libErr := f.ImportedLibraries()
+		var runpathEntries []string
+		for _, tag := range []elf.DynTag{elf.DT_RUNPATH, elf.DT_RPATH} {
+			values, _ := f.DynString(tag)
+			runpathEntries = append(runpathEntries, values...)
+		}
 		f.Close()
 		if libErr != nil {
 			return nil, fmt.Errorf("%w: read dependencies of %s: %v", ErrInvalidPackage, relPath, libErr)
@@ -100,9 +146,19 @@ func CheckDependencies(extractedRoot string) (missing []string, err error) {
 				needed[lib] = struct{}{}
 			}
 		}
+		for _, dir := range expandELFRunpaths(runpathEntries, filepath.Dir(filePath)) {
+			addPkgDir(dir)
+		}
 	}
 
-	dirs := defaultLibraryDirs
+	dirs := make([]string, 0, len(packageDirs)+len(extraDirs)+len(defaultLibraryDirs))
+	dirs = append(dirs, packageDirs...)
+	for _, dir := range extraDirs {
+		if dir != "" {
+			dirs = append(dirs, filepath.Clean(dir))
+		}
+	}
+	dirs = append(dirs, defaultLibraryDirs...)
 	ldconfig := ldconfigLibraries()
 	for lib := range needed {
 		if findLibrary(lib, dirs) || ldconfigHas(ldconfig, lib) {

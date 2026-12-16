@@ -41,6 +41,25 @@ func TestFindLibrary(t *testing.T) {
 	}
 }
 
+func TestExpandELFRunpaths(t *testing.T) {
+	origin := filepath.Join(string(filepath.Separator), "pkg", "plugins", "plugin_core_vm")
+	got := expandELFRunpaths([]string{"$ORIGIN/../..:${ORIGIN}/../../deps:/abs/lib:", "relative:bad\x00dir"}, origin)
+	want := []string{
+		filepath.Join(origin, "..", ".."),
+		filepath.Join(origin, "..", "..", "deps"),
+		filepath.Join(string(filepath.Separator), "abs", "lib"),
+		filepath.Join(origin, "relative"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != filepath.Clean(want[i]) {
+			t.Fatalf("dir[%d] = %q, want %q", i, got[i], filepath.Clean(want[i]))
+		}
+	}
+}
+
 func TestCheckDependenciesUnsupported(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("Linux host performs real ELF dependency inspection")

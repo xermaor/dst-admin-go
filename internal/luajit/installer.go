@@ -69,7 +69,18 @@ func NewInstaller(layout *InstallLayout) *Installer {
 			}
 			return nil
 		},
-		dependencyCheck: CheckDependencies,
+		dependencyCheck: func(extractedRoot string) ([]string, error) {
+			var extraDirs []string
+			if layout != nil {
+				extraDirs = append(extraDirs,
+					filepath.Join(layout.Root, "bin64", "lib64"),
+					filepath.Join(layout.Root, "bin64"),
+					layout.LibDir,
+					filepath.Join(layout.ModDir, "bin64", "linux", "lib64"),
+				)
+			}
+			return CheckDependenciesWithDirs(extractedRoot, extraDirs...)
+		},
 	}
 }
 
