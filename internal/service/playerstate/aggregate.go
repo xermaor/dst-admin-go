@@ -9,6 +9,7 @@ import (
 	"dst-admin-go/internal/model"
 	apperrors "dst-admin-go/internal/platform/errors"
 	"dst-admin-go/internal/platform/validate"
+	"dst-admin-go/internal/service/dstConfig"
 
 	"gorm.io/gorm"
 )
@@ -97,23 +98,22 @@ func hasRole(roles []string, target string) bool {
 	return false
 }
 
-func (s *Service) scopedModel(m any) *gorm.DB {
+func (s *Service) scopedModel(cluster string, m any) *gorm.DB {
 	q := s.db.Model(m)
-	cluster := s.cluster()
 	return q.Where("(cluster_name = ? OR cluster_name = '' OR cluster_name IS NULL)", cluster)
 }
 
 // loadIdentities aggregates known-player identities from persisted records and
 // applies access-list roles. Identities are keyed by KuId when known, otherwise
 // SteamId or name, and are never merged across different KuIds.
-func (s *Service) loadIdentities() (map[string]*Identity, error) {
+func (s *Service) loadIdentities(cluster string) (map[string]*Identity, error) {
 	if s.db == nil {
 		return nil, apperrors.Internal("数据库未初始化", nil)
 	}
 	identities := make(map[string]*Identity)
 
 	var connects []model.Connect
-	if err := s.scopedModel(&model.Connect{}).Order("created_at ASC").Find(&connects).Error; err != nil {
+	if err := s.scopedModel(cluster, &model.Connect{}).Order("created_at ASC").Find(&connects).Error; err != nil {
 		return nil, apperrors.Internal("读取玩家连接记录失败", err)
 	}
 	for _, c := range connects {
@@ -128,7 +128,7 @@ func (s *Service) loadIdentities() (map[string]*Identity, error) {
 	}
 
 	var spawns []model.Spawn
-	if err := s.scopedModel(&model.Spawn{}).Order("created_at ASC").Find(&spawns).Error; err != nil {
+	if err := s.scopedModel(cluster, &model.Spawn{}).Order("created_at ASC").Find(&spawns).Error; err != nil {
 		return nil, apperrors.Internal("读取玩家角色记录失败", err)
 	}
 	for _, sp := range spawns {
@@ -143,7 +143,7 @@ func (s *Service) loadIdentities() (map[string]*Identity, error) {
 	}
 
 	var logs []model.PlayerLog
-	if err := s.scopedModel(&model.PlayerLog{}).Order("created_at ASC").Find(&logs).Error; err != nil {
+	if err := s.scopedModel(cluster, &model.PlayerLog{}).Order("created_at ASC").Find(&logs).Error; err != nil {
 		return nil, apperrors.Internal("读取玩家日志失败", err)
 	}
 	for _, l := range logs {
@@ -161,7 +161,7 @@ func (s *Service) loadIdentities() (map[string]*Identity, error) {
 	}
 
 	var ops []model.PlayerOperation
-	if err := s.scopedModel(&model.PlayerOperation{}).Order("created_at ASC").Find(&ops).Error; err != nil {
+	if err := s.scopedModel(cluster, &model.PlayerOperation{}).Order("created_at ASC").Find(&ops).Error; err != nil {
 		return nil, apperrors.Internal("读取玩家操作记录失败", err)
 	}
 	for _, op := range ops {
@@ -175,7 +175,7 @@ func (s *Service) loadIdentities() (map[string]*Identity, error) {
 		bumpLastOnline(id, op.CreatedAt)
 	}
 
-	access := s.loadAccessRoles()
+	access := s.loadAccessRoles(cluster)
 	for _, id := range identities {
 		id.Roles = unionRoles(id.Roles, access.rolesFor(id.KuID, id.SteamID))
 	}
@@ -190,8 +190,8 @@ func (s *Service) collectOnlineSnapshots(ctx context.Context, world string) []Wo
 	return result.Worlds
 }
 
-func (s *Service) mergeOnlineSnapshots(identities map[string]*Identity, snaps []WorldSnapshot) {
-	access := s.loadAccessRoles()
+func (s *Service) mergeOnlineSnapshots(cluster string, identities map[string]*Identity, snaps []WorldSnapshot) {
+	access := s.loadAccessRoles(cluster)
 	for _, ws := range snaps {
 		for _, p := range ws.Players {
 			id := ensureIdentity(identities, p.KuID, p.SteamID, p.Name)
@@ -199,7 +199,13 @@ func (s *Service) mergeOnlineSnapshots(identities map[string]*Identity, snaps []
 				continue
 			}
 			id.Online = true
-			id.WorldUUID = ws.WorldUUID
+			worldUUID := cleanText(p.WorldUUID)
+			if worldUUID == "" {
+				worldUUID = cleanText(ws.WorldUUID)
+			}
+			if worldUUID != "" {
+				id.WorldUUID = worldUUID
+			}
 			if v := cleanText(p.SteamID); v != "" {
 				id.SteamID = v
 			}
@@ -221,7 +227,9 @@ func (s *Service) ListPlayers(ctx context.Context, filter PlayerFilter) ([]Ident
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	identities, err := s.loadIdentities()
+	cluster := dstConfig.ClusterFor(ctx, s.cluster)
+	ctx = dstConfig.WithCluster(ctx, cluster)
+	identities, err := s.loadIdentities(cluster)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -235,23 +243,18 @@ func (s *Service) ListPlayers(ctx context.Context, filter PlayerFilter) ([]Ident
 	worldAll := worldFilter == "" || strings.EqualFold(worldFilter, "all")
 	canonicalWorld := ""
 	if !worldAll {
-		if lv, err := s.resolveWorld(s.cluster(), worldFilter); err == nil {
+		if lv, err := s.resolveWorld(cluster, worldFilter); err == nil {
 			canonicalWorld = lv.Uuid
 		} else {
 			canonicalWorld = worldFilter
 		}
 	}
 
-	needSnapshots := status == "online" || status == "offline" || !worldAll
-	if needSnapshots {
-		snaps := s.collectOnlineSnapshots(ctx, func() string {
-			if worldAll {
-				return "all"
-			}
-			return canonicalWorld
-		}())
-		s.mergeOnlineSnapshots(identities, snaps)
-	}
+	// Always merge live snapshots across running worlds before filtering and
+	// sorting so default/all/admin lists include current online players, roles,
+	// worlds and offline classification. SnapshotWorld reads through the cache.
+	snaps := s.collectOnlineSnapshots(ctx, "all")
+	s.mergeOnlineSnapshots(cluster, identities, snaps)
 
 	query := strings.ToLower(strings.TrimSpace(filter.Query))
 	roleFilter := strings.ToLower(strings.TrimSpace(filter.Role))
@@ -286,9 +289,11 @@ func (s *Service) ListPlayers(ctx context.Context, filter PlayerFilter) ([]Ident
 			}
 		}
 		if !worldAll {
-			worldUUID := id.WorldUUID
-			if worldUUID == "" {
-				worldUUID = id.LastWorld
+			worldUUID := id.LastWorld
+			if id.Online {
+				worldUUID = id.WorldUUID
+			} else if worldUUID == "" {
+				worldUUID = id.WorldUUID
 			}
 			if worldUUID != canonicalWorld {
 				continue
@@ -346,7 +351,8 @@ func (s *Service) GetPlayer(ctx context.Context, kuID, world string) (PlayerDeta
 		return PlayerDetail{}, apperrors.BadRequest(apperrors.ERR_INVALID_PARAMS, "无效的玩家 KuId")
 	}
 	world = strings.TrimSpace(world)
-	cluster := s.cluster()
+	cluster := dstConfig.ClusterFor(ctx, s.cluster)
+	ctx = dstConfig.WithCluster(ctx, cluster)
 
 	var snapshot *PlayerSnapshot
 	findInWorld := func(target string) error {
@@ -386,7 +392,7 @@ func (s *Service) GetPlayer(ctx context.Context, kuID, world string) (PlayerDeta
 		}
 	}
 
-	identities, err := s.loadIdentities()
+	identities, err := s.loadIdentities(cluster)
 	if err != nil {
 		return PlayerDetail{}, err
 	}
@@ -412,7 +418,7 @@ func (s *Service) GetPlayer(ctx context.Context, kuID, world string) (PlayerDeta
 		identity.WorldUUID = snapshot.WorldUUID
 		identity.Roles = unionRoles(identity.Roles, snapshot.Roles)
 	}
-	identity.Roles = unionRoles(identity.Roles, s.loadAccessRoles().rolesFor(identity.KuID, identity.SteamID))
+	identity.Roles = unionRoles(identity.Roles, s.loadAccessRoles(cluster).rolesFor(identity.KuID, identity.SteamID))
 	if identity.Roles == nil {
 		identity.Roles = []string{}
 	}

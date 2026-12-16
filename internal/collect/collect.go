@@ -2,8 +2,10 @@ package collect
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"dst-admin-go/internal/model"
+	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"io"
 	"log"
 	"os"
@@ -65,10 +67,16 @@ type Collect struct {
 	baseLogPath string
 	clusterName string
 
-	worldProvider   func() []WorldLogTarget
-	eventPublisher  func(Event)
-	pollInterval    time.Duration
-	refreshInterval time.Duration
+	worldProvider    func() []WorldLogTarget
+	eventPublisher   func(Event)
+	pollInterval     time.Duration
+	refreshInterval  time.Duration
+	initialBaselines map[string]fileBaseline
+}
+
+type fileBaseline struct {
+	info os.FileInfo
+	size int64
 }
 
 type watchKind int
@@ -93,6 +101,41 @@ type serveLogState struct {
 	which        int
 	isNewConnect bool
 	incoming     []string
+
+	initialized bool
+	fileInfo    os.FileInfo
+	tail        []byte
+}
+
+const logTailWindow = 64
+
+func readTailBefore(f *os.File, offset int64) []byte {
+	n := int64(logTailWindow)
+	if offset < n {
+		n = offset
+	}
+	if n <= 0 {
+		return nil
+	}
+	buf := make([]byte, n)
+	read, err := f.ReadAt(buf, offset-n)
+	if read == 0 || (err != nil && err != io.EOF) {
+		return nil
+	}
+	return buf[:read]
+}
+
+func appendTail(tail, chunk []byte) []byte {
+	if len(chunk) >= logTailWindow {
+		return append([]byte(nil), chunk[len(chunk)-logTailWindow:]...)
+	}
+	combined := make([]byte, 0, len(tail)+len(chunk))
+	combined = append(combined, tail...)
+	combined = append(combined, chunk...)
+	if len(combined) > logTailWindow {
+		combined = combined[len(combined)-logTailWindow:]
+	}
+	return combined
 }
 
 func NewCollect(db *gorm.DB, baseLogPath, clusterName string) *Collect {
@@ -310,8 +353,29 @@ func (c *Collect) Start(parent context.Context) {
 	c.running = true
 	c.mu.Unlock()
 
+	// Snapshot existing file positions before returning so lines appended right
+	// after Start are collected while historical content is skipped.
+	baselines := c.captureBaselines()
+	c.mu.Lock()
+	c.initialBaselines = baselines
+	c.mu.Unlock()
+
 	c.wg.Add(1)
 	go c.run(ctx)
+}
+
+func (c *Collect) captureBaselines() map[string]fileBaseline {
+	specs := c.watchSpecs()
+	out := make(map[string]fileBaseline, len(specs))
+	for _, spec := range specs {
+		st, err := os.Stat(spec.filePath)
+		if err == nil && !st.IsDir() {
+			out[spec.key] = fileBaseline{info: st, size: st.Size()}
+		} else {
+			out[spec.key] = fileBaseline{}
+		}
+	}
+	return out
 }
 
 func (c *Collect) run(ctx context.Context) {
@@ -352,9 +416,19 @@ func (c *Collect) run(ctx context.Context) {
 			wctx, wcancel := context.WithCancel(ctx)
 			active[key] = wcancel
 			watch := spec
+			c.mu.Lock()
+			baseline, hasBaseline := c.initialBaselines[key]
+			if hasBaseline {
+				delete(c.initialBaselines, key)
+			}
+			c.mu.Unlock()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				if hasBaseline {
+					c.tailWatchWithBaseline(wctx, watch, &baseline)
+					return
+				}
 				c.tailWatch(wctx, watch)
 			}()
 		}
@@ -423,6 +497,10 @@ func (c *Collect) pollIntervalValue() time.Duration {
 }
 
 func (c *Collect) tailWatch(ctx context.Context, spec watchSpec) {
+	c.tailWatchWithBaseline(ctx, spec, nil)
+}
+
+func (c *Collect) tailWatchWithBaseline(ctx context.Context, spec watchSpec, baseline *fileBaseline) {
 	log.Println("开始采集 path:", spec.filePath)
 	ticker := time.NewTicker(c.pollIntervalValue())
 	defer ticker.Stop()
@@ -432,6 +510,19 @@ func (c *Collect) tailWatch(ctx context.Context, spec watchSpec) {
 		pending []byte
 		state   serveLogState
 	)
+	// Existing files are tailed from EOF; files that appear later are read from
+	// the beginning. Initial watchers use the baseline captured at Start so
+	// lines written immediately after Start are not skipped.
+	state.initialized = true
+	if baseline != nil {
+		if baseline.info != nil {
+			state.fileInfo = baseline.info
+			offset = baseline.size
+		}
+	} else if st, err := os.Stat(spec.filePath); err == nil && !st.IsDir() {
+		state.fileInfo = st
+		offset = st.Size()
+	}
 	for {
 		c.pollLogFile(&offset, &pending, spec, &state)
 		select {
@@ -443,9 +534,12 @@ func (c *Collect) tailWatch(ctx context.Context, spec watchSpec) {
 }
 
 func (c *Collect) pollLogFile(offset *int64, pending *[]byte, spec watchSpec, state *serveLogState) {
-	f, err := os.Open(spec.filePath)
+	f, err := fileUtils.OpenSharedRead(spec.filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			state.initialized = true
+			state.fileInfo = nil
+			state.tail = nil
 			*offset = 0
 			*pending = nil
 		}
@@ -454,18 +548,68 @@ func (c *Collect) pollLogFile(offset *int64, pending *[]byte, spec watchSpec, st
 	defer f.Close()
 
 	st, err := f.Stat()
-	if err != nil {
+	if err != nil || st.IsDir() {
 		return
 	}
 	size := st.Size()
-	if size < *offset {
+	if !state.initialized {
+		state.initialized = true
+		state.fileInfo = st
+		state.tail = readTailBefore(f, size)
+		*offset = size
+		*pending = nil
+		return
+	}
+	if state.fileInfo == nil || !os.SameFile(state.fileInfo, st) {
+		// The file appeared after being absent or was rotated/replaced. Read the
+		// new file from its beginning.
+		state.fileInfo = st
+		state.tail = nil
 		*offset = 0
 		*pending = nil
+	} else {
+		state.fileInfo = st
+		if size < *offset {
+			// Same file was truncated in place.
+			state.tail = nil
+			*offset = 0
+			*pending = nil
+		}
 	}
-	if size == *offset {
+	if size == 0 {
+		return
+	}
+	if *offset > 0 {
+		if len(state.tail) == 0 {
+			state.tail = readTailBefore(f, *offset)
+		}
+		if len(state.tail) > 0 {
+			n := int64(len(state.tail))
+			if n > *offset {
+				state.tail = nil
+				*offset = 0
+				*pending = nil
+			} else {
+				buf := make([]byte, n)
+				read, readErr := f.ReadAt(buf, *offset-n)
+				if read != len(buf) || (readErr != nil && readErr != io.EOF) || !bytes.Equal(buf, state.tail) {
+					// Content before the previous offset changed: the file was
+					// rewritten/truncated between polls.
+					state.tail = nil
+					*offset = 0
+					*pending = nil
+				}
+			}
+		}
+	}
+	if size <= *offset {
+		if *offset == size && *offset > 0 && len(state.tail) == 0 {
+			state.tail = readTailBefore(f, *offset)
+		}
 		return
 	}
 	if _, err := f.Seek(*offset, io.SeekStart); err != nil {
+		state.tail = nil
 		*offset = 0
 		*pending = nil
 		return
@@ -475,6 +619,7 @@ func (c *Collect) pollLogFile(offset *int64, pending *[]byte, spec watchSpec, st
 		chunk, readErr := reader.ReadString('\n')
 		if len(chunk) > 0 {
 			*offset += int64(len(chunk))
+			state.tail = appendTail(state.tail, []byte(chunk))
 			if strings.HasSuffix(chunk, "\n") {
 				line := chunk
 				if len(*pending) > 0 {

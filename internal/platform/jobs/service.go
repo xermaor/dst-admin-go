@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"dst-admin-go/internal/model"
@@ -16,6 +17,7 @@ import (
 const (
 	StatusPending     = "pending"
 	StatusRunning     = "running"
+	StatusCancelling  = "cancelling"
 	StatusSucceeded   = "succeeded"
 	StatusFailed      = "failed"
 	StatusCancelled   = "cancelled"
@@ -29,6 +31,46 @@ var (
 	ErrNotCancelable = errors.New("job not cancelable")
 	ErrTerminal      = errors.New("job already terminal")
 )
+
+func activeStatuses() []string {
+	return []string{StatusPending, StatusRunning, StatusCancelling}
+}
+
+// Cancelable reports whether cancellation can be requested for the job in its
+// current state. Queued jobs can always be cancelled; running jobs only when
+// their kind cooperates with context cancellation and the current stage has
+// not entered an irreversible mutation phase.
+func Cancelable(j *model.OperationJob) bool {
+	if j == nil {
+		return false
+	}
+	if j.Status == StatusPending {
+		return true
+	}
+	if j.Status != StatusRunning {
+		return false
+	}
+	if !runningCancelableKind(j.Kind) {
+		return false
+	}
+	return runningCancelableStage(j.Stage)
+}
+
+func runningCancelableKind(kind string) bool {
+	switch kind {
+	case "luajit.download", "room.start", "room.stop", "room.restart":
+		return true
+	}
+	return strings.HasPrefix(kind, "player.")
+}
+
+func runningCancelableStage(stage string) bool {
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "install", "inspect", "remove", "restore", "commit", "apply", "swap", "replace":
+		return false
+	}
+	return true
+}
 
 type CreateRequest struct {
 	Kind           string
@@ -84,8 +126,31 @@ func (s *Service) CreateTx(tx *gorm.DB, req CreateRequest) (*model.OperationJob,
 	return j, nil
 }
 
+type receiptKey struct{}
+type saveReceipt func(*gorm.DB, *model.OperationJob) error
+
+// WithReceipt binds the request's acceptance receipt to the same transaction
+// as the new pending job. No worker or subscriber sees an uncommitted job.
+func WithReceipt(ctx context.Context, save func(*gorm.DB, *model.OperationJob) error) context.Context {
+	return context.WithValue(ctx, receiptKey{}, saveReceipt(save))
+}
+
 func (s *Service) Create(ctx context.Context, req CreateRequest) (*model.OperationJob, error) {
-	j, err := s.CreateTx(s.db.WithContext(ctx), req)
+	db := s.db.WithContext(ctx)
+	var j *model.OperationJob
+	var err error
+	if save, ok := ctx.Value(receiptKey{}).(saveReceipt); ok {
+		err = db.Transaction(func(tx *gorm.DB) error {
+			var createErr error
+			j, createErr = s.CreateTx(tx, req)
+			if createErr != nil {
+				return createErr
+			}
+			return save(tx, j)
+		})
+	} else {
+		j, err = s.CreateTx(db, req)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +168,10 @@ func (s *Service) get(ctx context.Context, id uint) (*model.OperationJob, error)
 		return nil, err
 	}
 	return &j, nil
+}
+
+func isActiveStatus(status string) bool {
+	return status == StatusPending || status == StatusRunning || status == StatusCancelling
 }
 
 func isTerminal(status string) bool {
@@ -138,6 +207,19 @@ func (s *Service) Start(ctx context.Context, id uint) error {
 	if res.Error != nil {
 		return res.Error
 	}
+	if res.RowsAffected == 0 {
+		cur, getErr := s.get(ctx, id)
+		if getErr != nil {
+			return getErr
+		}
+		if cur.Status == StatusRunning {
+			return nil
+		}
+		if isTerminal(cur.Status) {
+			return fmt.Errorf("%w: %s", ErrTerminal, cur.Status)
+		}
+		return fmt.Errorf("job %d cannot start from status %s", id, cur.Status)
+	}
 	j.Status = StatusRunning
 	j.StartedAt = &now
 	s.publish(j)
@@ -150,7 +232,7 @@ func (s *Service) UpdateProgress(ctx context.Context, id uint, u ProgressUpdate)
 	if err != nil {
 		return err
 	}
-	if j.Status != StatusPending && j.Status != StatusRunning {
+	if !isActiveStatus(j.Status) {
 		return fmt.Errorf("%w: %s", ErrTerminal, j.Status)
 	}
 	updates := map[string]any{}
@@ -181,8 +263,24 @@ func (s *Service) UpdateProgress(ctx context.Context, id uint, u ProgressUpdate)
 	if len(updates) == 0 {
 		return nil
 	}
-	if err := s.db.WithContext(ctx).Model(&model.OperationJob{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		return err
+	res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
+		Where("id = ? AND status IN ?", id, activeStatuses()).
+		Updates(updates)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		cur, getErr := s.get(ctx, id)
+		if getErr != nil {
+			return getErr
+		}
+		if isTerminal(cur.Status) {
+			return fmt.Errorf("%w: %s", ErrTerminal, cur.Status)
+		}
+		return fmt.Errorf("job %d cannot update progress from status %s", id, cur.Status)
+	}
+	if updated, getErr := s.get(ctx, id); getErr == nil {
+		j = updated
 	}
 	s.publish(j)
 	return nil
@@ -199,21 +297,17 @@ func marshalResult(result any) (string, error) {
 	return string(b), nil
 }
 
-// Succeed marks a pending/running job succeeded with progress 100.
+// Succeed marks a pending/running/cancelling job succeeded with progress 100.
+// Completion wins over a pending cancellation request so a task that finished
+// its work is not misreported as cancelled.
 func (s *Service) Succeed(ctx context.Context, id uint, result any) error {
-	j, err := s.get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if j.Status != StatusPending && j.Status != StatusRunning {
-		return fmt.Errorf("%w: %s", ErrTerminal, j.Status)
-	}
 	resJSON, err := marshalResult(result)
 	if err != nil {
 		return err
 	}
 	now := time.Now()
-	if err := s.db.WithContext(ctx).Model(&model.OperationJob{}).Where("id = ?", id).
+	res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
+		Where("id = ? AND status IN ?", id, activeStatuses()).
 		Updates(map[string]any{
 			"status":      StatusSucceeded,
 			"progress":    100,
@@ -221,28 +315,27 @@ func (s *Service) Succeed(ctx context.Context, id uint, result any) error {
 			"result":      resJSON,
 			"error":       "",
 			"error_code":  "",
-		}).Error; err != nil {
-		return err
+		})
+	if res.Error != nil {
+		return res.Error
 	}
-	j.Status = StatusSucceeded
-	j.Progress = 100
-	j.FinishedAt = &now
-	j.Result = resJSON
-	j.Error = ""
-	j.ErrorCode = ""
-	s.publish(j)
-	return nil
-}
-
-// Fail marks a pending/running job failed.
-func (s *Service) Fail(ctx context.Context, id uint, errorCode, message string, result any) error {
-	j, err := s.get(ctx, id)
+	if res.RowsAffected == 0 {
+		cur, getErr := s.get(ctx, id)
+		if getErr != nil {
+			return getErr
+		}
+		return fmt.Errorf("%w: %s", ErrTerminal, cur.Status)
+	}
+	updated, err := s.get(ctx, id)
 	if err != nil {
 		return err
 	}
-	if j.Status != StatusPending && j.Status != StatusRunning {
-		return fmt.Errorf("%w: %s", ErrTerminal, j.Status)
-	}
+	s.publish(updated)
+	return nil
+}
+
+// Fail marks a pending/running/cancelling job failed.
+func (s *Service) Fail(ctx context.Context, id uint, errorCode, message string, result any) error {
 	resJSON, err := marshalResult(result)
 	if err != nil {
 		return err
@@ -256,40 +349,134 @@ func (s *Service) Fail(ctx context.Context, id uint, errorCode, message string, 
 	}
 	if resJSON != "" {
 		updates["result"] = resJSON
-		j.Result = resJSON
 	}
-	if err := s.db.WithContext(ctx).Model(&model.OperationJob{}).Where("id = ?", id).
-		Updates(updates).Error; err != nil {
-		return err
+	res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
+		Where("id = ? AND status IN ?", id, activeStatuses()).
+		Updates(updates)
+	if res.Error != nil {
+		return res.Error
 	}
-	j.Status = StatusFailed
-	j.FinishedAt = &now
-	j.Error = message
-	j.ErrorCode = errorCode
-	s.publish(j)
-	return nil
-}
-
-// Cancel transitions a pending/running job to cancelled.
-func (s *Service) Cancel(ctx context.Context, id uint) error {
-	j, err := s.get(ctx, id)
+	if res.RowsAffected == 0 {
+		cur, getErr := s.get(ctx, id)
+		if getErr != nil {
+			return getErr
+		}
+		return fmt.Errorf("%w: %s", ErrTerminal, cur.Status)
+	}
+	updated, err := s.get(ctx, id)
 	if err != nil {
 		return err
 	}
-	if j.Status != StatusPending && j.Status != StatusRunning {
-		return ErrNotCancelable
+	s.publish(updated)
+	return nil
+}
+
+// Cancel requests cancellation of a pending or running job. Pending jobs are
+// cancelled immediately; running jobs enter cancelling and are only finalized
+// after the worker acknowledges the cancellation.
+func (s *Service) Cancel(ctx context.Context, id uint) error {
+	return s.requestCancel(ctx, id, true)
+}
+
+// MarkCancelling transitions a pending or running job to cancelling without
+// finalizing it. Callers use this when a worker owns queued resources and must
+// release them before the row becomes terminal.
+func (s *Service) MarkCancelling(ctx context.Context, id uint) error {
+	return s.requestCancel(ctx, id, false)
+}
+
+func (s *Service) requestCancel(ctx context.Context, id uint, finalizePending bool) error {
+	for range 4 {
+		j, err := s.get(ctx, id)
+		if err != nil {
+			return err
+		}
+		switch j.Status {
+		case StatusCancelling:
+			return nil
+		case StatusPending:
+			if !finalizePending {
+				res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
+					Where("id = ? AND status = ?", id, StatusPending).
+					Updates(map[string]any{"status": StatusCancelling})
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected == 0 {
+					continue
+				}
+				j.Status = StatusCancelling
+				s.publish(j)
+				return nil
+			}
+			now := time.Now()
+			res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
+				Where("id = ? AND status = ?", id, StatusPending).
+				Updates(map[string]any{
+					"status":      StatusCancelled,
+					"finished_at": &now,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				continue
+			}
+			j.Status = StatusCancelled
+			j.FinishedAt = &now
+			s.publish(j)
+			return nil
+		case StatusRunning:
+			if !Cancelable(j) {
+				return ErrNotCancelable
+			}
+			res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
+				Where("id = ? AND status = ? AND stage = ?", id, StatusRunning, j.Stage).
+				Updates(map[string]any{"status": StatusCancelling})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				continue
+			}
+			j.Status = StatusCancelling
+			s.publish(j)
+			return nil
+		default:
+			return ErrNotCancelable
+		}
 	}
+	return ErrNotCancelable
+}
+
+// AcknowledgeCancel confirms that the worker stopped executing the job. It is
+// safe to call after a cancellation request or when the worker context ends.
+func (s *Service) AcknowledgeCancel(ctx context.Context, id uint) error {
 	now := time.Now()
-	if err := s.db.WithContext(ctx).Model(&model.OperationJob{}).Where("id = ?", id).
+	res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
+		Where("id = ? AND status IN ?", id, activeStatuses()).
 		Updates(map[string]any{
 			"status":      StatusCancelled,
 			"finished_at": &now,
-		}).Error; err != nil {
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		cur, err := s.get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if cur.Status == StatusCancelled {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrTerminal, cur.Status)
+	}
+	updated, err := s.get(ctx, id)
+	if err != nil {
 		return err
 	}
-	j.Status = StatusCancelled
-	j.FinishedAt = &now
-	s.publish(j)
+	s.publish(updated)
 	return nil
 }
 
@@ -328,11 +515,13 @@ func (s *Service) List(ctx context.Context, status, kind, cluster string, page, 
 	return jobs, total, nil
 }
 
-// ReconcileInterrupted marks pending/running jobs interrupted after a restart.
+// ReconcileInterrupted marks pending/running/cancelling jobs interrupted after
+// a restart. A cancelling row has no worker acknowledgement, so its outcome is
+// unknown and must be surfaced as interrupted rather than cancelled.
 func (s *Service) ReconcileInterrupted(ctx context.Context) (int64, error) {
 	now := time.Now()
 	res := s.db.WithContext(ctx).Model(&model.OperationJob{}).
-		Where("status IN ?", []string{StatusPending, StatusRunning}).
+		Where("status IN ?", activeStatuses()).
 		Updates(map[string]any{
 			"status":      StatusInterrupted,
 			"message":     "interrupted by restart",

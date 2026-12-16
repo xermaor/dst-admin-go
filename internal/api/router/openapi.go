@@ -365,7 +365,7 @@ func buildOpenAPISpec() map[string]any {
 				"operator":       strProp("发起人"),
 				"status": map[string]any{
 					"type": "string",
-					"enum": []string{"pending", "running", "succeeded", "failed", "cancelled", "interrupted"},
+					"enum": []string{"pending", "running", "cancelling", "succeeded", "failed", "cancelled", "interrupted"},
 				},
 				"progress":     intProp("进度 0-100"),
 				"message":      strProp("当前消息"),
@@ -595,16 +595,18 @@ func buildOpenAPISpec() map[string]any {
 		"World": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"uuid":          strProp("世界 UUID"),
-				"name":          strProp("世界名称"),
-				"isMaster":      boolProp("是否主世界"),
-				"running":       boolProp("是否运行中"),
-				"status":        strProp("状态"),
-				"port":          intProp("端口"),
-				"playersOnline": intProp("在线玩家数"),
-				"modsEnabled":   intProp("启用模组数"),
-				"runtimeMode":   strProp("运行时模式"),
-				"exists":        boolProp("目录是否存在"),
+				"uuid":            strProp("世界 UUID"),
+				"name":            strProp("世界名称"),
+				"isMaster":        boolProp("是否主世界"),
+				"running":         boolProp("是否运行中"),
+				"status":          strProp("状态"),
+				"port":            intProp("端口"),
+				"playersOnline":   intProp("在线玩家数"),
+				"modsEnabled":     intProp("启用模组数"),
+				"runtimeMode":     strProp("期望运行模式"),
+				"lastRuntimeMode": strProp("上次成功运行的模式"),
+				"actualMode":      nullableStringProp("当前进程的实际运行模式，未知或已停止时为 null"),
+				"exists":          boolProp("目录是否存在"),
 			},
 		},
 		"WorldList": map[string]any{
@@ -675,6 +677,7 @@ func buildOpenAPISpec() map[string]any {
 				"name":        strProp("模板名称"),
 				"path":        strProp("模板路径"),
 				"isMaster":    boolProp("是否主世界模板"),
+				"canApply":    boolProp("可作为完整集群模板应用"),
 				"description": strProp("模板描述"),
 			},
 		},
@@ -685,6 +688,13 @@ func buildOpenAPISpec() map[string]any {
 				"items": arraySchema("WorldTemplate"),
 			},
 		},
+		"WorldMapStatus": objectSchema([]string{"worldUuid", "worldName", "saveAvailable", "imageAvailable", "stale"}, map[string]any{
+			"worldUuid": strProp("世界 UUID"), "worldName": strProp("世界名称"),
+			"saveAvailable": boolProp("是否有存档"), "saveUpdatedAt": nullableStringProp("存档更新时间"),
+			"imageAvailable": boolProp("是否已生成地图"), "imageUpdatedAt": nullableStringProp("地图更新时间"),
+			"stale": boolProp("地图是否已过期"), "imageVersion": strProp("地图版本"),
+			"width": intProp("宽度"), "height": intProp("高度"), "sizeBytes": int64Prop("图片字节数"),
+		}),
 		"SaveSummary": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -1860,7 +1870,7 @@ func buildOpenAPISpec() map[string]any {
 				[]any{
 					queryParam("page", "integer", "页码，默认 1", false),
 					queryParam("pageSize", "integer", "每页数量，默认 20，最大 100", false),
-					queryEnumParam("status", "string", "按状态过滤", []string{"pending", "running", "succeeded", "failed", "cancelled", "interrupted"}),
+					queryEnumParam("status", "string", "按状态过滤", []string{"pending", "running", "cancelling", "succeeded", "failed", "cancelled", "interrupted"}),
 					queryParam("kind", "string", "按任务类型过滤", false),
 				},
 				map[string]any{
@@ -1898,7 +1908,7 @@ func buildOpenAPISpec() map[string]any {
 				"jobs",
 				[]any{pathIDParam()},
 				map[string]any{
-					"200": jsonResponse("任务已取消", 200, "success", jobExample("cancelled"), "Job"),
+					"200": jsonResponse("已请求取消（cancelling）或已取消（cancelled）", 200, "success", jobExample("cancelling"), "Job"),
 					"400": errorInvalidRequest,
 					"401": errorUnauthorized,
 					"403": errorForbidden,
@@ -2260,7 +2270,39 @@ func buildOpenAPISpec() map[string]any {
 				false,
 			),
 		},
+		"/worlds/{uuid}/map": map[string]any{
+			"get": operation("查询世界地图缓存状态", "worlds", []any{userParam}, map[string]any{
+				"200": jsonResponse("地图状态", 200, "success", map[string]any{
+					"worldUuid": "Master", "worldName": "Master", "saveAvailable": true, "imageAvailable": false, "stale": true,
+					"saveUpdatedAt": "2026-12-01T12:00:00Z", "imageUpdatedAt": nil, "width": 0, "height": 0, "sizeBytes": 0, "imageVersion": "",
+				}, "WorldMapStatus"),
+				"401": errorUnauthorized, "404": errorNotFound, "500": errorInternal,
+			}, false),
+		},
+		"/worlds/{uuid}/map/render": map[string]any{
+			"post": operation("生成世界地图", "worlds", []any{userParam, idempotencyHeader,
+				bodyParam("body", objectSchema(nil, map[string]any{"force": boolProp("强制重新生成")}), false),
+			}, map[string]any{
+				"202": jsonResponse("已接受生成任务", 202, "accepted", jobAcceptedExample("pending"), "JobAccepted"),
+				"400": errorInvalidRequest, "401": errorUnauthorized, "403": errorForbidden, "404": errorNotFound, "409": errorConflict,
+				"422": errorResponse(422, "ERR_INVALID_PARAMS", "未找到可用的世界存档"), "500": errorInternal,
+			}, false),
+		},
+		"/worlds/{uuid}/map/image": map[string]any{
+			"get": operationWithProduces("查看已生成的地图", "worlds", []any{userParam}, map[string]any{
+				"200": binaryResponse("PNG 地图图片", "image/png", "PNG image bytes"),
+				"401": errorUnauthorized, "404": errorNotFound, "500": errorInternal,
+			}, false, []string{"image/png"}),
+		},
 		"/preinstall": map[string]any{
+			"post": operation("应用预装世界模板", "worlds", []any{idempotencyHeader,
+				bodyParam("body", objectSchema([]string{"name"}, map[string]any{"name": strProp("模板名称")}), false),
+				queryParam("name", "string", "未提供请求体时使用的模板名称", false),
+			}, map[string]any{
+				"202": jsonResponse("已接受模板任务", 202, "accepted", jobAcceptedExample("pending"), "JobAccepted"),
+				"400": errorInvalidRequest, "401": errorUnauthorized, "403": errorForbidden, "404": errorNotFound, "409": errorConflict,
+				"422": errorResponse(422, "ERR_INVALID_PARAMS", "模板无效"), "500": errorInternal,
+			}, false),
 			"get": operation(
 				"列出预装世界模板",
 				"worlds",
@@ -2355,14 +2397,14 @@ func buildOpenAPISpec() map[string]any {
 				"runtime",
 				[]any{
 					userParam,
-					queryParam("lines", "integer", "初始回放行数，默认 200", false),
+					queryParam("lines", "integer", "初始快照行数，默认 200", false),
 				},
 				map[string]any{
 					"200": map[string]any{
-						"description": "text/event-stream 日志流（非 JSON Envelope）；事件 log 的 data 为 {\"line\": string}，异常时发送 error 事件，心跳为注释行",
+						"description": "text/event-stream 日志流（非 JSON Envelope）；连接建立时先发送 snapshot 事件（data 为日志快照 {worldUuid, path, lines, totalBytes, updatedAt}）作为唯一基线，随后增量发送 log 事件（data 为 {\"line\": string}），异常时发送 error 事件，心跳为注释行",
 						"schema":      map[string]any{"type": "string"},
 						"examples": map[string]any{
-							"text/event-stream": "event: log\ndata: {\"line\":\"[00:00:00] hello\"}\n\n",
+							"text/event-stream": "event: snapshot\ndata: {\"worldUuid\":\"Master\",\"path\":\"server_log.txt\",\"lines\":[\"[00:00:00] hello\"],\"totalBytes\":21}\n\nevent: log\ndata: {\"line\":\"[00:00:01] world\"}\n\n",
 						},
 					},
 					"400": errorInvalidParams,

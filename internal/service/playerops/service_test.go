@@ -20,6 +20,7 @@ import (
 	"dst-admin-go/internal/platform/audit"
 	"dst-admin-go/internal/platform/config"
 	apperrors "dst-admin-go/internal/platform/errors"
+	"dst-admin-go/internal/platform/idempotency"
 	"dst-admin-go/internal/platform/jobs"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/playerstate"
@@ -1090,10 +1091,10 @@ func TestExecuteSyncIdempotencyReplayAndConflict(t *testing.T) {
 
 	// In-flight record returns conflict.
 	hash, _ := requestHash(req)
-	internalKey := "v2:playerops:Cluster_1:alice:inflight-key"
+	scope, internalKey := idempotency.ScopedKey("Cluster_1", "alice", "inflight-key")
 	if err := env.db.Create(&model.IdempotencyRecord{
 		Key: internalKey, Method: "POST", Path: operationPath, Status: 0,
-		RequestHash: hash, Scope: "v2:playerops:Cluster_1:alice", ExpiresAt: time.Now().Add(time.Hour),
+		RequestHash: hash, Scope: scope, ExpiresAt: time.Now().Add(time.Hour),
 	}).Error; err != nil {
 		t.Fatalf("create inflight: %v", err)
 	}

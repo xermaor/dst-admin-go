@@ -91,6 +91,7 @@ func TestCollectorMultiWorldEventsAndDB(t *testing.T) {
 	})
 	c.Start(context.Background())
 	defer c.Stop()
+	time.Sleep(100 * time.Millisecond)
 
 	appendLogLine(t, filepath.Join(base, "Master", "server_chat_log.txt"), "[2026-12-16 10:00:00]: [Join Announcement] Alice")
 	appendLogLine(t, filepath.Join(base, "Master", "server_chat_log.txt"), "[2026-12-16 10:00:02]: [Say] (KU_alice) Alice: hello master")
@@ -172,6 +173,7 @@ func TestCollectorMultiWorldEventsAndDB(t *testing.T) {
 	mu.Lock()
 	targets = append(targets, WorldLogTarget{WorldUUID: "Custom", Name: "Custom", DirPath: thirdDir})
 	mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
 	appendLogLine(t, filepath.Join(thirdDir, "server_chat_log.txt"), "[2026-12-16 10:01:00]: [Leave Announcement] Carol")
 	waitFor(t, 3*time.Second, func() bool { return hasEvent("leave", "Custom") })
 

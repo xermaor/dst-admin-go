@@ -299,6 +299,129 @@ func TestConsoleValidationAuditAndQueue(t *testing.T) {
 	}
 }
 
+func TestFollowLogsWithSnapshotRotationPartialAndRewrite(t *testing.T) {
+	proc := &fakeProcess{running: map[string]bool{"Cluster_1:Master": true}}
+	svc, resolver, _, _ := setupRuntimeTest(t, proc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logPath := resolver.ServerLogPath("Cluster_1", "Master")
+	if err := os.WriteFile(logPath, []byte("l1\nl2\npartial"), 0o644); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	var (
+		mu        sync.Mutex
+		snapshots []LogTailDTO
+		tail      []string
+	)
+	linesCh := make(chan string, 32)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- svc.FollowLogsWithSnapshot(ctx, "Master", 5, func(snapshot LogTailDTO) error {
+			mu.Lock()
+			snapshots = append(snapshots, snapshot)
+			mu.Unlock()
+			return nil
+		}, func(line string) error {
+			mu.Lock()
+			tail = append(tail, line)
+			mu.Unlock()
+			linesCh <- line
+			return nil
+		})
+	}()
+
+	nextLine := func() string {
+		t.Helper()
+		select {
+		case line := <-linesCh:
+			return line
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for log line")
+			return ""
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		ready := len(snapshots) == 1
+		mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for snapshot")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	snapshot := snapshots[0]
+	mu.Unlock()
+	if strings.Join(snapshot.Lines, ",") != "l1,l2" {
+		t.Fatalf("snapshot lines = %v, want [l1 l2] (partial excluded)", snapshot.Lines)
+	}
+	if snapshot.TotalBytes != int64(len("l1\nl2\npartial")) || snapshot.Path != logPath || snapshot.UpdatedAt == nil {
+		t.Fatalf("snapshot metadata = %+v", snapshot)
+	}
+
+	// Completing the partial line emits it exactly once.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(" done\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if got := nextLine(); got != "partial done" {
+		t.Fatalf("completed partial line = %q", got)
+	}
+
+	// Rotation drains the old file before switching to the replacement.
+	f, err = os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("old tail\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if err := os.Rename(logPath, logPath+".old"); err != nil {
+		t.Fatalf("rotate log: %v", err)
+	}
+	if err := os.WriteFile(logPath, []byte("new1\n"), 0o644); err != nil {
+		t.Fatalf("write rotated log: %v", err)
+	}
+	var gotLines []string
+	for len(gotLines) < 2 {
+		gotLines = append(gotLines, nextLine())
+	}
+	if strings.Join(gotLines, ",") != "old tail,new1" {
+		t.Fatalf("rotation lines = %v, want [old tail new1]", gotLines)
+	}
+
+	// Truncate and rewrite larger than the previous offset; must restart at 0.
+	if err := os.WriteFile(logPath, []byte("rewritten line 1\nrewritten line 2\nrewritten line 3\n"), 0o644); err != nil {
+		t.Fatalf("rewrite log: %v", err)
+	}
+	for _, want := range []string{"rewritten line 1", "rewritten line 2", "rewritten line 3"} {
+		if got := nextLine(); got != want {
+			t.Fatalf("rewrite line = %q, want %q", got, want)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("FollowLogsWithSnapshot error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FollowLogsWithSnapshot did not stop after cancel")
+	}
+}
+
 func TestLogsAndFollowLogs(t *testing.T) {
 	proc := &fakeProcess{running: map[string]bool{"Cluster_1:Master": true}}
 	svc, resolver, _, _ := setupRuntimeTest(t, proc)

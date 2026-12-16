@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,9 +36,13 @@ func (s stubDstConfig) GetDstConfig(string) (dstConfig.DstConfig, error) { retur
 func (s stubDstConfig) SaveDstConfig(string, dstConfig.DstConfig) error  { return nil }
 
 type fakeGame struct {
-	mu      sync.Mutex
-	running map[string]bool
-	calls   []string
+	mu         sync.Mutex
+	running    map[string]bool
+	calls      []string
+	stopAllErr error
+	statusErr  error
+	statusHook func(levelName string, call int) (bool, error)
+	statusCall int
 }
 
 func newFakeGame() *fakeGame {
@@ -75,12 +80,25 @@ func (f *fakeGame) StopAll(clusterName string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "stopAll")
+	if f.stopAllErr != nil {
+		return f.stopAllErr
+	}
+	for key := range f.running {
+		f.running[key] = false
+	}
 	return nil
 }
 
 func (f *fakeGame) Status(clusterName, levelName string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statusCall++
+	if f.statusHook != nil {
+		return f.statusHook(levelName, f.statusCall)
+	}
+	if f.statusErr != nil {
+		return false, f.statusErr
+	}
 	return f.running[levelName], nil
 }
 
@@ -88,6 +106,24 @@ func (f *fakeGame) Command(clusterName, levelName, command string) error { retur
 
 func (f *fakeGame) PsAuxSpecified(clusterName, levelName string) game.DstPsAux {
 	return game.DstPsAux{}
+}
+
+func (f *fakeGame) setStopAllErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopAllErr = err
+}
+
+func (f *fakeGame) setStatusErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statusErr = err
+}
+
+func (f *fakeGame) setStatusHook(hook func(levelName string, call int) (bool, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statusHook = hook
 }
 
 func (f *fakeGame) setRunning(levelName string, running bool) {
@@ -111,6 +147,7 @@ type worldTestEnv struct {
 	runner     *worker.Runner
 	db         *gorm.DB
 	dataDir    string
+	backupDir  string
 	clusterDir string
 }
 
@@ -134,10 +171,12 @@ func newWorldTestEnv(t *testing.T) *worldTestEnv {
 
 	storageRoot := filepath.Join(root, "storage")
 	dataDir := filepath.Join(root, "data")
+	backupDir := filepath.Join(root, "backups")
 	dstCfg := dstConfig.DstConfig{
 		Cluster:                 "Cluster_1",
 		Persistent_storage_root: storageRoot,
 		Conf_dir:                "DoNotStarveTogether",
+		Backup:                  backupDir,
 	}
 	stub := stubDstConfig{cfg: dstCfg}
 	resolver, err := archive.NewPathResolver(nil, stub)
@@ -182,6 +221,7 @@ func newWorldTestEnv(t *testing.T) *worldTestEnv {
 		runner:     runner,
 		db:         db,
 		dataDir:    dataDir,
+		backupDir:  backupDir,
 		clusterDir: clusterDir,
 	}
 }
@@ -257,6 +297,15 @@ func TestListGetAndNotFound(t *testing.T) {
 	byUUID, err := env.svc.Get(ctx, "Master")
 	if err != nil || byUUID.Uuid != "Master" {
 		t.Fatalf("get by uuid failed: %+v err=%v", byUUID, err)
+	}
+
+	writeTestFile(t, filepath.Join(env.clusterDir, "level.json"), `{"levelList":[{"name":"Forest","file":"Master","runtimeMode":"arena-gc","lastRuntimeMode":"luajit"}]}`)
+	persisted, err := env.svc.Get(ctx, "Master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.RuntimeMode != "arena-gc" || persisted.LastRuntimeMode != "luajit" {
+		t.Fatalf("runtime modes not propagated: runtime=%q last=%q", persisted.RuntimeMode, persisted.LastRuntimeMode)
 	}
 
 	_, err = env.svc.Get(ctx, "missing")
@@ -637,6 +686,267 @@ func TestCreateAndDeleteJobs(t *testing.T) {
 	// Delete of non-existent world.
 	_, err = env.svc.Delete(ctx, "Missing", "Missing", "alice", "req-del2")
 	requireAppError(t, err, 404, apperrors.ERR_NOT_FOUND)
+}
+
+func TestDeleteRechecksStateAfterLock(t *testing.T) {
+	env := newWorldTestEnv(t)
+	ctx := context.Background()
+	env.runner.Start(context.Background())
+	t.Cleanup(env.runner.Stop)
+
+	// The synchronous check sees stopped, but after acquiring the lock the
+	// world is running again; deletion must abort before backup/delete.
+	env.game.setStatusHook(func(_ string, call int) (bool, error) {
+		return call > 1, nil
+	})
+	job, err := env.svc.Delete(ctx, "Master", "Forest", "alice", "req-race-running")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForJob(t, env.jobs, job.ID)
+	if done.Status != jobs.StatusFailed || done.ErrorCode != apperrors.ERR_GAME_RUNNING {
+		t.Fatalf("delete race job = %s/%s error=%q, want failed/%s", done.Status, done.ErrorCode, done.Error, apperrors.ERR_GAME_RUNNING)
+	}
+	if _, err := os.Stat(filepath.Join(env.clusterDir, "Master")); err != nil {
+		t.Fatalf("world dir must remain after rejected delete: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(env.dataDir, "backups", "worlds")); err == nil && len(entries) > 0 {
+		t.Fatalf("rejected delete must not create backup: %v", entries)
+	}
+
+	// A status query failure after the lock must also reject deletion.
+	env2 := newWorldTestEnv(t)
+	env2.runner.Start(context.Background())
+	t.Cleanup(env2.runner.Stop)
+	env2.game.setStatusHook(func(_ string, call int) (bool, error) {
+		if call == 1 {
+			return false, nil
+		}
+		return false, errors.New("status unavailable")
+	})
+	job2, err := env2.svc.Delete(ctx, "Master", "Forest", "alice", "req-race-error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done2 := waitForJob(t, env2.jobs, job2.ID)
+	if done2.Status != jobs.StatusFailed || done2.ErrorCode != apperrors.ERR_INTERNAL {
+		t.Fatalf("delete status error job = %s/%s, want failed/%s", done2.Status, done2.ErrorCode, apperrors.ERR_INTERNAL)
+	}
+	if _, err := os.Stat(filepath.Join(env2.clusterDir, "Master")); err != nil {
+		t.Fatalf("world dir must remain after status error: %v", err)
+	}
+
+	// Synchronous status query failure rejects before creating a job.
+	env3 := newWorldTestEnv(t)
+	env3.game.setStatusErr(errors.New("status unavailable"))
+	_, err = env3.svc.Delete(ctx, "Master", "Forest", "alice", "req-status-error")
+	requireAppError(t, err, 500, apperrors.ERR_INTERNAL)
+	var count int64
+	if err := env3.db.Model(&model.OperationJob{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("status error enqueued jobs: %d", count)
+	}
+}
+
+func prepareTemplateWorkingDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeTestFile(t, filepath.Join("static", "template", "server.ini"), `[NETWORK]
+server_port = {{.ServerPort}}
+
+[SHARD]
+is_master = {{.IsMaster}}
+name = {{.Name}}
+id = {{.Id}}
+
+[ACCOUNT]
+encode_user_path = {{.EncodeUserPath}}
+
+[STEAM]
+master_server_port = {{.MasterServerPort}}
+authentication_port = {{.AuthenticationPort}}
+`)
+	return dir
+}
+
+func TestCreateWorldAppliesTemplate(t *testing.T) {
+	env := newWorldTestEnv(t)
+	ctx := context.Background()
+	env.runner.Start(context.Background())
+	t.Cleanup(env.runner.Stop)
+	prepareTemplateWorkingDir(t)
+
+	levelLua := `return { desc = "template world", overrides = { day = "long" } }`
+	modLua := `return { ["123456"] = { enabled = true } }`
+	writeTestFile(t, filepath.Join("static", "preinstall", "CaveTpl", "leveldataoverride.lua"), levelLua)
+	writeTestFile(t, filepath.Join("static", "preinstall", "CaveTpl", "modoverrides.lua"), modLua)
+	writeTestFile(t, filepath.Join("static", "preinstall", "CaveTpl", "server.ini"), "[NETWORK]\nserver_port = 13000\n[SHARD]\nis_master = true\nname = Ignored\nid = 20000\n[STEAM]\nauthentication_port = 9000\nmaster_server_port = 27020\n")
+
+	job, err := env.svc.Create(ctx, CreateWorldRequest{
+		Name:     "TemplateCave",
+		Uuid:     "TemplateCave1",
+		IsMaster: false,
+		Template: "CaveTpl",
+	}, "alice", "req-template")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireJobSucceeded(t, env.jobs, job.ID)
+
+	createdDir := filepath.Join(env.clusterDir, "TemplateCave1")
+	gotLevel, err := os.ReadFile(filepath.Join(createdDir, "leveldataoverride.lua"))
+	if err != nil || string(gotLevel) != levelLua {
+		t.Fatalf("leveldataoverride not applied: %q err=%v", gotLevel, err)
+	}
+	gotMod, err := os.ReadFile(filepath.Join(createdDir, "modoverrides.lua"))
+	if err != nil || string(gotMod) != modLua {
+		t.Fatalf("modoverrides not applied: %q err=%v", gotMod, err)
+	}
+	iniBytes, err := os.ReadFile(filepath.Join(createdDir, "server.ini"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	iniContent := string(iniBytes)
+	if !strings.Contains(iniContent, "server_port = 10998") || !strings.Contains(iniContent, "is_master = false") || !strings.Contains(iniContent, "name = TemplateCave") || !strings.Contains(iniContent, "id = 20000") || !strings.Contains(iniContent, "authentication_port = 9000") {
+		t.Fatalf("unexpected server.ini content:\n%s", iniContent)
+	}
+
+	// Nested cluster templates pick the world matching isMaster.
+	writeTestFile(t, filepath.Join("static", "preinstall", "ClusterTpl", "Master", "leveldataoverride.lua"), `return { desc = "master" }`)
+	writeTestFile(t, filepath.Join("static", "preinstall", "ClusterTpl", "Master", "modoverrides.lua"), "return {}")
+	writeTestFile(t, filepath.Join("static", "preinstall", "ClusterTpl", "Caves", "leveldataoverride.lua"), `return { desc = "caves" }`)
+	writeTestFile(t, filepath.Join("static", "preinstall", "ClusterTpl", "Caves", "modoverrides.lua"), "return {}")
+	masterJob, err := env.svc.Create(ctx, CreateWorldRequest{
+		Name:     "NestedMaster",
+		Uuid:     "NestedMaster1",
+		IsMaster: true,
+		Port:     12001,
+		Template: "ClusterTpl",
+	}, "alice", "req-template-nested")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireJobSucceeded(t, env.jobs, masterJob.ID)
+	gotMaster, err := os.ReadFile(filepath.Join(env.clusterDir, "NestedMaster1", "leveldataoverride.lua"))
+	if err != nil || !strings.Contains(string(gotMaster), `desc = "master"`) {
+		t.Fatalf("nested master template not applied: %q err=%v", gotMaster, err)
+	}
+
+	// Invalid templates are rejected before a job is created.
+	writeTestFile(t, filepath.Join("static", "preinstall", "BadLua", "leveldataoverride.lua"), "return {")
+	writeTestFile(t, filepath.Join("static", "preinstall", "EmptyTpl", "notes.txt"), "no configs")
+	var jobsBefore int64
+	if err := env.db.Model(&model.OperationJob{}).Count(&jobsBefore).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err = env.svc.Create(ctx, CreateWorldRequest{Name: "BadTplWorld", Template: "MissingTpl"}, "alice", "req-bad1")
+	requireAppError(t, err, 404, apperrors.ERR_NOT_FOUND)
+	writeTestFile(t, filepath.Join("static", "preinstall", "BadIni", "server.ini"), "[STEAM]\nauthentication_port = invalid\n")
+	_, err = env.svc.Create(ctx, CreateWorldRequest{Name: "BadIniWorld", Template: "BadIni"}, "alice", "req-bad-ini")
+	requireAppError(t, err, 422, apperrors.ERR_INVALID_PARAMS)
+	_, err = env.svc.Create(ctx, CreateWorldRequest{Name: "BadTplWorld", Template: "BadLua"}, "alice", "req-bad2")
+	requireAppError(t, err, 422, apperrors.ERR_INVALID_PARAMS)
+	_, err = env.svc.Create(ctx, CreateWorldRequest{Name: "BadTplWorld", Template: "EmptyTpl"}, "alice", "req-bad3")
+	requireAppError(t, err, 422, apperrors.ERR_INVALID_PARAMS)
+	_, err = env.svc.Create(ctx, CreateWorldRequest{Name: "BadTplWorld", Template: "../CaveTpl"}, "alice", "req-bad4")
+	requireAppError(t, err, 422, apperrors.ERR_INVALID_PARAMS)
+	var jobsAfter int64
+	if err := env.db.Model(&model.OperationJob{}).Count(&jobsAfter).Error; err != nil {
+		t.Fatal(err)
+	}
+	if jobsAfter != jobsBefore {
+		t.Fatalf("invalid templates enqueued jobs: before=%d after=%d", jobsBefore, jobsAfter)
+	}
+}
+
+func TestApplyPreinstallTemplate(t *testing.T) {
+	env := newWorldTestEnv(t)
+	ctx := context.Background()
+	env.runner.Start(context.Background())
+	t.Cleanup(env.runner.Stop)
+	prepareTemplateWorkingDir(t)
+
+	writeTestFile(t, filepath.Join("static", "preinstall", "Survival", "cluster.ini"), "[GAMEPLAY]\ngame_mode = survival\n")
+	writeTestFile(t, filepath.Join("static", "preinstall", "Survival", "Master", "server.ini"), "[NETWORK]\nserver_port = 10999\n")
+	writeTestFile(t, filepath.Join("static", "preinstall", "Survival", "Master", "leveldataoverride.lua"), "return {}")
+	writeTestFile(t, filepath.Join(env.clusterDir, "cluster_token.txt"), "old-token")
+	writeTestFile(t, filepath.Join(env.clusterDir, "adminlist.txt"), "KU_ADMIN")
+	writeTestFile(t, filepath.Join(env.clusterDir, "old-marker.txt"), "old")
+
+	env.game.setRunning("Master", true)
+	job, err := env.svc.ApplyPreinstall(ctx, "Survival", "alice", "req-preinstall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Kind != "preinstall.apply" || job.Target != "Survival" {
+		t.Fatalf("unexpected preinstall job: %+v", job)
+	}
+	requireJobSucceeded(t, env.jobs, job.ID)
+
+	if _, err := os.Stat(filepath.Join(env.clusterDir, "old-marker.txt")); !os.IsNotExist(err) {
+		t.Fatalf("old cluster marker should be replaced, err=%v", err)
+	}
+	clusterIni, err := os.ReadFile(filepath.Join(env.clusterDir, "cluster.ini"))
+	if err != nil || !strings.Contains(string(clusterIni), "game_mode = survival") {
+		t.Fatalf("template cluster.ini not applied: %q err=%v", clusterIni, err)
+	}
+	token, err := os.ReadFile(filepath.Join(env.clusterDir, "cluster_token.txt"))
+	if err != nil || string(token) != "old-token" {
+		t.Fatalf("cluster token not preserved: %q err=%v", token, err)
+	}
+	admin, err := os.ReadFile(filepath.Join(env.clusterDir, "adminlist.txt"))
+	if err != nil || string(admin) != "KU_ADMIN" {
+		t.Fatalf("adminlist not preserved: %q err=%v", admin, err)
+	}
+	if entries, err := os.ReadDir(env.backupDir); err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".zip") {
+		t.Fatalf("expected cluster backup zip, err=%v entries=%v", err, entries)
+	}
+
+	// Empty/missing templates are rejected before enqueueing a job.
+	writeTestFile(t, filepath.Join("static", "preinstall", "Empty", "notes.txt"), "not empty")
+	emptyDir := filepath.Join("static", "preinstall", "NoFiles")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	templates, err := env.svc.PreinstallTemplates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applicable := make([]string, 0)
+	for _, tpl := range templates {
+		if tpl.CanApply {
+			applicable = append(applicable, tpl.Name)
+		}
+	}
+	if len(applicable) != 1 || applicable[0] != "Survival" {
+		t.Fatalf("applicable templates: %v", applicable)
+	}
+	_, err = env.svc.ApplyPreinstall(ctx, "Missing", "alice", "req-preinstall-missing")
+	requireAppError(t, err, 404, apperrors.ERR_NOT_FOUND)
+	_, err = env.svc.ApplyPreinstall(ctx, "Empty", "alice", "req-preinstall-notes")
+	requireAppError(t, err, 422, apperrors.ERR_INVALID_PARAMS)
+	_, err = env.svc.ApplyPreinstall(ctx, "NoFiles", "alice", "req-preinstall-empty")
+	requireAppError(t, err, 422, apperrors.ERR_INVALID_PARAMS)
+	_, err = env.svc.ApplyPreinstall(ctx, "../Survival", "alice", "req-preinstall-bad")
+	requireAppError(t, err, 422, apperrors.ERR_INVALID_PARAMS)
+
+	// Stop failure aborts before touching the archive.
+	writeTestFile(t, filepath.Join(env.clusterDir, "keep-marker.txt"), "keep")
+	env.game.setStopAllErr(errors.New("stop failed"))
+	stopJob, err := env.svc.ApplyPreinstall(ctx, "Survival", "alice", "req-preinstall-stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopDone := waitForJob(t, env.jobs, stopJob.ID)
+	if stopDone.Status != jobs.StatusFailed || stopDone.ErrorCode != apperrors.ERR_INTERNAL {
+		t.Fatalf("stop failure job = %s/%s, want failed/%s", stopDone.Status, stopDone.ErrorCode, apperrors.ERR_INTERNAL)
+	}
+	if _, err := os.Stat(filepath.Join(env.clusterDir, "keep-marker.txt")); err != nil {
+		t.Fatalf("cluster changed despite stop failure: %v", err)
+	}
 }
 
 func TestPreinstallTemplatesAndSaveSummaryMissingDir(t *testing.T) {

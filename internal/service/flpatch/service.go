@@ -371,6 +371,17 @@ func (s *Service) SaveConfig(clusterName, configText string, cpuText *string) er
 	return writeAtomic(filepath.Join(dir, configName), []byte(configText))
 }
 
+func isRunningDstProcess(name string) bool {
+	switch name {
+	case "dontstarve_dedicated_server_nullrenderer_x64",
+		"dontstarve_dedicated_server_nullrenderer_x64_1",
+		"dontstarve_dedicated_server_nullrenderer_x64_luajit":
+		return true
+	default:
+		return false
+	}
+}
+
 func runningProcesses(cluster, dir string) ([]Process, error) {
 	result := []Process{}
 	libraryPath := filepath.Join(dir, libraryName)
@@ -394,9 +405,7 @@ func runningProcesses(cluster, dir string) ([]Process, error) {
 		if len(args) == 0 {
 			continue
 		}
-		switch filepath.Base(args[0]) {
-		case "dontstarve_dedicated_server_nullrenderer_x64", "dontstarve_dedicated_server_nullrenderer_x64_luajit":
-		default:
+		if !isRunningDstProcess(filepath.Base(args[0])) {
 			continue
 		}
 		getArg := func(key string) string {

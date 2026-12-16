@@ -171,7 +171,7 @@ func (s *Service) SnapshotWorld(ctx context.Context, world string) (WorldSnapsho
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cluster := s.cluster()
+	cluster := dstConfig.ClusterFor(ctx, s.cluster)
 	lv, err := s.resolveWorld(cluster, world)
 	if err != nil {
 		return WorldSnapshot{}, err
@@ -184,14 +184,15 @@ func (s *Service) SnapshotWorld(ctx context.Context, world string) (WorldSnapsho
 		return WorldSnapshot{}, apperrors.Conflict(apperrors.ERR_WORLD_NOT_RUNNING, "世界未运行，无法获取玩家快照")
 	}
 
+	key := cluster + "\x00" + lv.Uuid
 	s.mu.Lock()
 	if s.cache != nil && s.cacheTTL > 0 {
-		if entry, ok := s.cache[lv.Uuid]; ok && time.Now().Before(entry.expires) {
+		if entry, ok := s.cache[key]; ok && time.Now().Before(entry.expires) {
 			s.mu.Unlock()
 			return entry.snapshot, nil
 		}
 	}
-	if flight, ok := s.inflight[lv.Uuid]; ok {
+	if flight, ok := s.inflight[key]; ok {
 		s.mu.Unlock()
 		select {
 		case <-flight.done:
@@ -204,7 +205,7 @@ func (s *Service) SnapshotWorld(ctx context.Context, world string) (WorldSnapsho
 	if s.inflight == nil {
 		s.inflight = make(map[string]*snapshotFlight)
 	}
-	s.inflight[lv.Uuid] = flight
+	s.inflight[key] = flight
 	s.mu.Unlock()
 
 	snap, snapErr := s.collectSnapshot(ctx, cluster, lv)
@@ -216,9 +217,9 @@ func (s *Service) SnapshotWorld(ctx context.Context, world string) (WorldSnapsho
 		if s.cache == nil {
 			s.cache = make(map[string]cacheEntry)
 		}
-		s.cache[lv.Uuid] = cacheEntry{snapshot: snap, expires: time.Now().Add(s.cacheTTL)}
+		s.cache[key] = cacheEntry{snapshot: snap, expires: time.Now().Add(s.cacheTTL)}
 	}
-	delete(s.inflight, lv.Uuid)
+	delete(s.inflight, key)
 	close(flight.done)
 	s.mu.Unlock()
 
@@ -279,7 +280,7 @@ func (s *Service) collectSnapshot(ctx context.Context, cluster string, lv levelC
 		}
 		return WorldSnapshot{}, apperrors.New(502, errSnapshotParseCode, message)
 	}
-	roles := s.loadAccessRoles()
+	roles := s.loadAccessRoles(cluster)
 	players := make([]PlayerSnapshot, 0, len(payload.Players))
 	for _, p := range payload.Players {
 		p.WorldUUID = lv.Uuid
@@ -411,7 +412,8 @@ func (s *Service) Online(ctx context.Context, world string) (OnlineResult, error
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cluster := s.cluster()
+	cluster := dstConfig.ClusterFor(ctx, s.cluster)
+	ctx = dstConfig.WithCluster(ctx, cluster)
 	target := strings.TrimSpace(world)
 	if target != "" && !strings.EqualFold(target, "all") {
 		snap, err := s.SnapshotWorld(ctx, target)
@@ -522,12 +524,11 @@ func listKeySet(items []string) map[string]bool {
 	return set
 }
 
-func (s *Service) loadAccessRoles() accessRoles {
+func (s *Service) loadAccessRoles(cluster string) accessRoles {
 	result := accessRoles{}
 	if s.gameCfg == nil {
 		return result
 	}
-	cluster := s.cluster()
 	if list, err := s.gameCfg.GetAdminList(cluster); err == nil {
 		result.admin = listKeySet(list)
 	}

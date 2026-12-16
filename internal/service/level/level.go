@@ -37,12 +37,32 @@ func NewLevelService(gameProcess game.Process, dstConfig dstConfig.Config, resol
 	}
 }
 
+// legacyRuntimeMode 返回集群旧 Bin 配置映射出的每世界默认模式。
+func (l *LevelService) legacyRuntimeMode(clusterName string) string {
+	if l.dstConfig == nil {
+		return ""
+	}
+	cfg, err := l.dstConfig.GetDstConfig(clusterName)
+	if err != nil {
+		return ""
+	}
+	return levelConfig.LegacyRuntimeModeFromBin(cfg.Bin)
+}
+
+func resolveLevelRuntimeMode(runtimeMode, legacyMode string) string {
+	if runtimeMode != "" {
+		return runtimeMode
+	}
+	return legacyMode
+}
+
 // GetLevelList 获取关卡列表
 func (l *LevelService) GetLevelList(clusterName string) []levelConfig.LevelInfo {
 	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
 	if err != nil {
 		return []levelConfig.LevelInfo{}
 	}
+	legacyMode := l.legacyRuntimeMode(clusterName)
 	var levels []levelConfig.LevelInfo
 	if len(config.LevelList) == 0 {
 		masterLevelPath := filepath.Join(l.resolver.ClusterPath(clusterName), "Master")
@@ -51,6 +71,7 @@ func (l *LevelService) GetLevelList(clusterName string) []levelConfig.LevelInfo 
 				IsMaster:          true,
 				LevelName:         "Forest",
 				Uuid:              "Master",
+				RuntimeMode:       resolveLevelRuntimeMode("", legacyMode),
 				Leveldataoverride: "return {}",
 				Modoverrides:      "return {}",
 				ServerIni:         levelConfig.NewMasterServerIni(),
@@ -95,6 +116,8 @@ func (l *LevelService) GetLevelList(clusterName string) []levelConfig.LevelInfo 
 		level1.LevelName = config.LevelList[i].Name
 		level1.Uuid = config.LevelList[i].File
 		level1.RunVersion = config.LevelList[i].RunVersion
+		level1.RuntimeMode = resolveLevelRuntimeMode(config.LevelList[i].RuntimeMode, legacyMode)
+		level1.LastRuntimeMode = config.LevelList[i].LastRuntimeMode
 		world := l.GetLevel(clusterName, config.LevelList[i].File)
 		level1.Leveldataoverride = world.Leveldataoverride
 		level1.Modoverrides = world.Modoverrides
@@ -109,11 +132,19 @@ func (l *LevelService) GetLevel(clusterName string, levelName string) levelConfi
 	levelFolderPath := filepath.Join(l.resolver.ClusterPath(clusterName), levelName)
 	config, _ := l.levelConfigUtils.GetLevelConfig(clusterName)
 	name := ""
-	for _, item := range config.LevelList {
-		if item.File == levelName {
-			name = item.Name
+	runtimeMode := ""
+	lastRuntimeMode := ""
+	if config != nil {
+		for _, item := range config.LevelList {
+			if item.File == levelName {
+				name = item.Name
+				runtimeMode = item.RuntimeMode
+				lastRuntimeMode = item.LastRuntimeMode
+				break
+			}
 		}
 	}
+	runtimeMode = resolveLevelRuntimeMode(runtimeMode, l.legacyRuntimeMode(clusterName))
 
 	// 读取 leveldataoverride.lua
 	lPath := filepath.Join(levelFolderPath, "leveldataoverride.lua")
@@ -137,6 +168,8 @@ func (l *LevelService) GetLevel(clusterName string, levelName string) levelConfi
 		IsMaster:          levelName == "Master",
 		LevelName:         name,
 		Uuid:              levelName,
+		RuntimeMode:       runtimeMode,
+		LastRuntimeMode:   lastRuntimeMode,
 		Leveldataoverride: leveldataoverride,
 		Modoverrides:      modoverrides,
 		ServerIni:         serverIni,

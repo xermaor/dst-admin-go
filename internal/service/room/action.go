@@ -11,6 +11,7 @@ import (
 	"dst-admin-go/internal/model"
 	apperrors "dst-admin-go/internal/platform/errors"
 	"dst-admin-go/internal/platform/jobs"
+	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/levelConfig"
 )
 
@@ -54,11 +55,12 @@ func (s *Service) Action(ctx context.Context, action, actor, requestID string) (
 	if strings.TrimSpace(actor) == "" {
 		actor = "system"
 	}
+	clusterName := dstConfig.ClusterFor(ctx, s.cluster)
 
 	detail, _ := json.Marshal(map[string]any{"action": action})
 	job, err := s.jobs.Create(ctx, jobs.CreateRequest{
 		Kind:        "room." + action,
-		ClusterName: s.clusterName,
+		ClusterName: clusterName,
 		Target:      "all",
 		Operator:    actor,
 		Detail:      string(detail),
@@ -74,7 +76,7 @@ func (s *Service) Action(ctx context.Context, action, actor, requestID string) (
 			return nil, err
 		}
 		defer unlock()
-		return s.runRoomAction(jobCtx, jobID, action)
+		return s.runRoomAction(jobCtx, jobID, clusterName, action)
 	}
 	if err := s.runner.Submit(jobID, task); err != nil {
 		_ = s.jobs.Fail(ctx, jobID, apperrors.ERR_INTERNAL, "提交任务失败: "+err.Error(), nil)
@@ -83,7 +85,7 @@ func (s *Service) Action(ctx context.Context, action, actor, requestID string) (
 	return job, nil
 }
 
-func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) (any, error) {
+func (s *Service) runRoomAction(ctx context.Context, jobID uint, clusterName, action string) (any, error) {
 	s.updateProgress(ctx, jobID, "prepare", 0, "准备执行房间操作")
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -91,7 +93,7 @@ func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) 
 
 	var worlds []levelConfig.LevelInfo
 	if s.levelSvc != nil {
-		worlds = s.levelSvc.GetLevelList(s.clusterName)
+		worlds = s.levelSvc.GetLevelList(clusterName)
 	}
 	if len(worlds) > 0 && s.gameProc == nil {
 		return nil, apperrors.Internal("游戏进程服务未初始化", nil)
@@ -111,7 +113,7 @@ func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := s.gameProc.Start(s.clusterName, lv.Uuid); err != nil {
+			if err := s.gameProc.Start(clusterName, lv.Uuid); err != nil {
 				return nil, fmt.Errorf("启动世界 %s 失败: %w", worldLabel(lv), err)
 			}
 			s.updateProgress(ctx, jobID, "start", progressFor(i+1, 10, 80),
@@ -123,7 +125,7 @@ func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := s.gameProc.Stop(s.clusterName, lv.Uuid); err != nil {
+			if err := s.gameProc.Stop(clusterName, lv.Uuid); err != nil {
 				return nil, fmt.Errorf("停止世界 %s 失败: %w", worldLabel(lv), err)
 			}
 			s.updateProgress(ctx, jobID, "stop", progressFor(i+1, 10, 80),
@@ -135,7 +137,7 @@ func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := s.gameProc.Stop(s.clusterName, lv.Uuid); err != nil {
+			if err := s.gameProc.Stop(clusterName, lv.Uuid); err != nil {
 				return nil, fmt.Errorf("停止世界 %s 失败: %w", worldLabel(lv), err)
 			}
 			s.updateProgress(ctx, jobID, "stop", progressFor(i+1, 10, 20),
@@ -143,7 +145,7 @@ func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) 
 		}
 		if total > 0 {
 			s.updateProgress(ctx, jobID, "stop", 30, "等待世界进程退出")
-			if err := s.waitStopped(ctx, worlds); err != nil {
+			if err := s.waitStopped(ctx, clusterName, worlds); err != nil {
 				return nil, err
 			}
 		}
@@ -152,7 +154,7 @@ func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := s.gameProc.Start(s.clusterName, lv.Uuid); err != nil {
+			if err := s.gameProc.Start(clusterName, lv.Uuid); err != nil {
 				return nil, fmt.Errorf("启动世界 %s 失败: %w", worldLabel(lv), err)
 			}
 			s.updateProgress(ctx, jobID, "start", progressFor(i+1, 40, 50),
@@ -172,12 +174,12 @@ func (s *Service) runRoomAction(ctx context.Context, jobID uint, action string) 
 	}, nil
 }
 
-func (s *Service) waitStopped(ctx context.Context, worlds []levelConfig.LevelInfo) error {
+func (s *Service) waitStopped(ctx context.Context, clusterName string, worlds []levelConfig.LevelInfo) error {
 	deadline := time.Now().Add(restartStopTimeout)
 	for {
 		allStopped := true
 		for _, lv := range worlds {
-			running, err := s.gameProc.Status(s.clusterName, lv.Uuid)
+			running, err := s.gameProc.Status(clusterName, lv.Uuid)
 			if err != nil {
 				return fmt.Errorf("查询世界 %s 状态失败: %w", worldLabel(lv), err)
 			}

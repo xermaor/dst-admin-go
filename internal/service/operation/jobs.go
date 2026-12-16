@@ -137,8 +137,3 @@ func (s *JobService) RunSync(kind, clusterName, target string, fn func(update fu
 	}
 	return updated, runErr
 }
-
-// CleanupExpiredIdempotency deletes expired idempotency records.
-func CleanupExpiredIdempotency(db *gorm.DB) error {
-	return db.Unscoped().Where("expires_at < ?", time.Now()).Delete(&model.IdempotencyRecord{}).Error
-}

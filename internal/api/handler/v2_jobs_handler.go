@@ -8,6 +8,7 @@ import (
 	"dst-admin-go/internal/platform/jobs"
 	"dst-admin-go/internal/platform/response"
 	"dst-admin-go/internal/platform/validate"
+	"dst-admin-go/internal/worker"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -15,12 +16,13 @@ import (
 
 // V2JobsHandler exposes job inspection and cancellation endpoints.
 type V2JobsHandler struct {
-	jobs *jobs.Service
+	jobs   *jobs.Service
+	runner *worker.Runner
 }
 
 // NewV2JobsHandler constructs a V2JobsHandler.
-func NewV2JobsHandler(jobsSvc *jobs.Service) *V2JobsHandler {
-	return &V2JobsHandler{jobs: jobsSvc}
+func NewV2JobsHandler(jobsSvc *jobs.Service, runner *worker.Runner) *V2JobsHandler {
+	return &V2JobsHandler{jobs: jobsSvc, runner: runner}
 }
 
 // RegisterProtected mounts authenticated job routes.
@@ -78,18 +80,61 @@ func (h *V2JobsHandler) Cancel(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.jobs.Cancel(c.Request.Context(), id); err != nil {
-		switch {
-		case errors.Is(err, jobs.ErrNotFound):
+	if h.runner == nil {
+		response.Fail(c, apperrors.Internal("任务执行器未初始化", nil))
+		return
+	}
+	ctx := c.Request.Context()
+	current, err := h.jobs.Get(ctx, id)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) || errors.Is(err, gorm.ErrRecordNotFound) {
 			response.Fail(c, apperrors.NotFound(apperrors.ERR_NOT_FOUND, "任务不存在"))
-		case errors.Is(err, jobs.ErrNotCancelable):
+			return
+		}
+		response.Fail(c, apperrors.Internal("查询任务失败", err))
+		return
+	}
+	queuedOwned := false
+	switch current.Status {
+	case jobs.StatusPending:
+		// Queued jobs without a runner owner can be cancelled directly. Runner
+		// owned queued jobs wait for the worker to release resources and ack.
+		queuedOwned = h.runner.Tracks(id)
+	case jobs.StatusRunning:
+		if !jobs.Cancelable(current) || !h.runner.Tracks(id) {
+			response.Fail(c, apperrors.New(409, "ERR_JOB_NOT_CANCELABLE", "任务已结束或不可取消"))
+			return
+		}
+	case jobs.StatusCancelling:
+		if !h.runner.Tracks(id) {
+			response.Fail(c, apperrors.New(409, "ERR_JOB_NOT_CANCELABLE", "任务已结束或不可取消"))
+			return
+		}
+	default:
+		response.Fail(c, apperrors.New(409, "ERR_JOB_NOT_CANCELABLE", "任务已结束或不可取消"))
+		return
+	}
+	var cancelErr error
+	if queuedOwned {
+		cancelErr = h.jobs.MarkCancelling(ctx, id)
+	} else {
+		cancelErr = h.jobs.Cancel(ctx, id)
+	}
+	if cancelErr != nil {
+		switch {
+		case errors.Is(cancelErr, jobs.ErrNotFound):
+			response.Fail(c, apperrors.NotFound(apperrors.ERR_NOT_FOUND, "任务不存在"))
+		case errors.Is(cancelErr, jobs.ErrNotCancelable):
 			response.Fail(c, apperrors.New(409, "ERR_JOB_NOT_CANCELABLE", "任务已结束或不可取消"))
 		default:
-			response.Fail(c, apperrors.Internal("取消任务失败", err))
+			response.Fail(c, apperrors.Internal("取消任务失败", cancelErr))
 		}
 		return
 	}
-	job, err := h.jobs.Get(c.Request.Context(), id)
+	if h.runner.Tracks(id) {
+		h.runner.Cancel(id)
+	}
+	job, err := h.jobs.Get(ctx, id)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) || errors.Is(err, gorm.ErrRecordNotFound) {
 			response.Fail(c, apperrors.NotFound(apperrors.ERR_NOT_FOUND, "任务不存在"))

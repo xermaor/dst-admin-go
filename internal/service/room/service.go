@@ -35,17 +35,16 @@ const (
 // Service implements the room domain: overview, cluster configuration, access
 // lists, room-wide process actions and health checks.
 type Service struct {
-	cfg         *config.Config
-	dstCfg      dstConfig.Config
-	gameCfg     *gameConfig.GameConfig
-	resolver    *archive.PathResolver
-	gameProc    game.Process
-	levelSvc    *level.LevelService
-	saveHealth  *savehealth.Service
-	audits      *audit.Service
-	jobs        *jobs.Service
-	runner      *worker.Runner
-	clusterName string
+	cfg        *config.Config
+	dstCfg     dstConfig.Config
+	gameCfg    *gameConfig.GameConfig
+	resolver   *archive.PathResolver
+	gameProc   game.Process
+	levelSvc   *level.LevelService
+	saveHealth *savehealth.Service
+	audits     *audit.Service
+	jobs       *jobs.Service
+	runner     *worker.Runner
 
 	mu sync.Mutex
 }
@@ -64,30 +63,34 @@ func NewService(
 	jobsSvc *jobs.Service,
 	runner *worker.Runner,
 ) *Service {
-	clusterName := defaultClusterName
-	if dstCfg != nil {
-		if c, err := dstCfg.GetDstConfig(""); err == nil && strings.TrimSpace(c.Cluster) != "" {
-			clusterName = strings.TrimSpace(c.Cluster)
-		}
-	}
 	return &Service{
-		cfg:         cfg,
-		dstCfg:      dstCfg,
-		gameCfg:     gameCfg,
-		resolver:    resolver,
-		gameProc:    gameProc,
-		levelSvc:    levelSvc,
-		saveHealth:  saveHealth,
-		audits:      audits,
-		jobs:        jobsSvc,
-		runner:      runner,
-		clusterName: clusterName,
+		cfg:        cfg,
+		dstCfg:     dstCfg,
+		gameCfg:    gameCfg,
+		resolver:   resolver,
+		gameProc:   gameProc,
+		levelSvc:   levelSvc,
+		saveHealth: saveHealth,
+		audits:     audits,
+		jobs:       jobsSvc,
+		runner:     runner,
 	}
 }
 
-// ClusterName returns the resolved room cluster name.
+// ClusterName returns the currently configured room cluster name.
 func (s *Service) ClusterName() string {
-	return s.clusterName
+	return s.cluster()
+}
+
+func (s *Service) cluster() string {
+	if s != nil && s.dstCfg != nil {
+		if c, err := s.dstCfg.GetDstConfig(""); err == nil {
+			if name := strings.TrimSpace(c.Cluster); name != "" {
+				return name
+			}
+		}
+	}
+	return defaultClusterName
 }
 
 func (s *Service) dataDir() string {
@@ -140,7 +143,7 @@ func (s *Service) backupFile(src, name string) error {
 	return fsutil.CopyFile(src, dst, 0)
 }
 
-func (s *Service) recordAudit(ctx context.Context, actor, action, target, detail, requestID string) {
+func (s *Service) recordAudit(ctx context.Context, clusterName, actor, action, target, detail, requestID string) {
 	if s.audits == nil {
 		return
 	}
@@ -148,7 +151,7 @@ func (s *Service) recordAudit(ctx context.Context, actor, action, target, detail
 		actor = "system"
 	}
 	if err := s.audits.Record(ctx, audit.Entry{
-		ClusterName: s.clusterName,
+		ClusterName: clusterName,
 		Actor:       actor,
 		Action:      action,
 		Target:      target,
@@ -163,15 +166,16 @@ func (s *Service) recordAudit(ctx context.Context, actor, action, target, detail
 // Overview aggregates room, world, process and save-health state.
 func (s *Service) Overview(ctx context.Context) (Overview, error) {
 	now := time.Now().UTC()
+	clusterName := s.cluster()
 	out := Overview{
-		ClusterName: s.clusterName,
+		ClusterName: clusterName,
 		Worlds:      []WorldSummary{},
 		LuaJit:      LuaJitSummary{Installed: false, Version: ""},
 		GeneratedAt: now.Format(time.RFC3339),
 	}
 
 	if s.levelSvc != nil {
-		for _, lv := range s.levelSvc.GetLevelList(s.clusterName) {
+		for _, lv := range s.levelSvc.GetLevelList(clusterName) {
 			item := WorldSummary{
 				Uuid:     lv.Uuid,
 				Name:     lv.LevelName,
@@ -180,12 +184,12 @@ func (s *Service) Overview(ctx context.Context) (Overview, error) {
 				Port:     lv.ServerIni.ServerPort,
 			}
 			if s.gameProc != nil {
-				if running, err := s.gameProc.Status(s.clusterName, lv.Uuid); err == nil {
+				if running, err := s.gameProc.Status(clusterName, lv.Uuid); err == nil {
 					item.Running = running
 				}
 				if item.Running {
 					item.Status = "running"
-					ps := s.gameProc.PsAuxSpecified(s.clusterName, lv.Uuid)
+					ps := s.gameProc.PsAuxSpecified(clusterName, lv.Uuid)
 					if cpu, err := strconv.ParseFloat(strings.TrimSpace(ps.CpuUage), 64); err == nil && cpu >= 0 {
 						item.CpuPercent = new(cpu)
 					}
@@ -204,7 +208,7 @@ func (s *Service) Overview(ctx context.Context) (Overview, error) {
 
 	if s.saveHealth != nil {
 		summary := &SaveHealthSummary{Status: "ok"}
-		report, err := s.saveHealth.Check(s.clusterName)
+		report, err := s.saveHealth.Check(clusterName)
 		if err != nil {
 			summary.Status = "error"
 			summary.IssueCount = 1
@@ -232,8 +236,13 @@ func (s *Service) Overview(ctx context.Context) (Overview, error) {
 
 // worlds returns the current level list or an empty slice when unavailable.
 func (s *Service) worlds() []levelConfig.LevelInfo {
+	return s.worldsFor(s.cluster())
+}
+
+// worldsFor returns the level list for cluster or nil when unavailable.
+func (s *Service) worldsFor(clusterName string) []levelConfig.LevelInfo {
 	if s.levelSvc == nil {
 		return nil
 	}
-	return s.levelSvc.GetLevelList(s.clusterName)
+	return s.levelSvc.GetLevelList(clusterName)
 }

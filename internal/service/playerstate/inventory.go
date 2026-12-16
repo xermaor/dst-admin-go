@@ -6,6 +6,7 @@ import (
 
 	apperrors "dst-admin-go/internal/platform/errors"
 	"dst-admin-go/internal/platform/validate"
+	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/levelConfig"
 )
 
@@ -26,7 +27,7 @@ func (s *Service) InventoryWithWorld(ctx context.Context, kuID, world, session s
 	if s.invSvc == nil {
 		return nil, apperrors.Internal("玩家背包服务未初始化", nil)
 	}
-	cluster := s.cluster()
+	cluster := dstConfig.ClusterFor(ctx, s.cluster)
 	var lv levelConfig.LevelInfo
 	world = strings.TrimSpace(world)
 	if world != "" && !strings.EqualFold(world, "all") {

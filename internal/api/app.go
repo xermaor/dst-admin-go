@@ -46,6 +46,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gin-contrib/sessions"
@@ -219,19 +220,45 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 	if collector != nil {
 		collector.SetMonitor(core.Monitor)
 		collector.SetWorldProvider(func() []collect.WorldLogTarget {
-			levels := levelService.GetLevelList(clusterName)
+			current := clusterName
+			if cfg, err := dstConfigService.GetDstConfig(""); err == nil {
+				if name := strings.TrimSpace(cfg.Cluster); name != "" {
+					current = name
+				}
+			}
+			levels := levelService.GetLevelList(current)
 			targets := make([]collect.WorldLogTarget, 0, len(levels))
 			for _, lvl := range levels {
 				targets = append(targets, collect.WorldLogTarget{
 					WorldUUID: lvl.Uuid,
 					Name:      lvl.LevelName,
-					DirPath:   resolverService.LevelPath(clusterName, lvl.Uuid),
+					DirPath:   resolverService.LevelPath(current, lvl.Uuid),
 					IsMaster:  lvl.IsMaster,
 				})
 			}
 			return targets
 		})
 	}
+	if notifier, ok := dstConfigService.(dstConfig.SaveNotifier); ok {
+		notifier.OnSave(func(change dstConfig.ConfigChange) {
+			oldCluster := strings.TrimSpace(change.Old.Cluster)
+			newCluster := strings.TrimSpace(change.New.Cluster)
+			clusterChanged := oldCluster != newCluster
+			pathChanged := clusterChanged ||
+				change.Old.Persistent_storage_root != change.New.Persistent_storage_root ||
+				change.Old.Conf_dir != change.New.Conf_dir
+			if pathChanged && newCluster != "" && collector != nil && resolverService != nil {
+				collector.SwitchCluster(resolverService.ClusterPath(newCluster), newCluster)
+			}
+			if clusterChanged && core.Monitor != nil {
+				core.Monitor.SwitchCluster(newCluster)
+			}
+			if pathChanged && core.Players != nil {
+				core.Players.InvalidateClusterCache()
+			}
+		})
+	}
+	core.Maps = dstMap.NewService(resolverService, dstConfigService, levelService, dstMapGenerator, core.Jobs, core.Runner, core.Audit)
 	core.PlayerLog = playerLogService
 	core.Stats = statisticsService
 	core.Fleet = fleetService

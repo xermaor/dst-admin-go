@@ -322,6 +322,27 @@ func TestSnapshotWorldSuccessCacheAndRoles(t *testing.T) {
 	}
 }
 
+func TestSnapshotDoesNotCrossClusters(t *testing.T) {
+	svc, proc, resolver, _, _ := setupService(t, "Master")
+	svc.cacheTTL = time.Minute
+	if err := os.CopyFS(resolver.ClusterPath("Forest"), os.DirFS(resolver.ClusterPath("Cluster_1"))); err != nil {
+		t.Fatal(err)
+	}
+	proc.setRunning("Forest", "Master", true)
+	proc.hook = func(cluster, level, command string) error {
+		return writeMarker(resolver.ServerLogPath(cluster, level), requestIDFromCommand(t, command), snapshotJSON(t, PlayerSnapshot{KuID: "KU_" + cluster}))
+	}
+	for _, cluster := range []string{"Cluster_1", "Forest", "Cluster_1"} {
+		snap, err := svc.SnapshotWorld(dstConfig.WithCluster(context.Background(), cluster), "Master")
+		if err != nil || len(snap.Players) != 1 || snap.Players[0].KuID != "KU_"+cluster {
+			t.Fatalf("snapshot for %s: %+v, %v", cluster, snap, err)
+		}
+	}
+	if proc.commandCount() != 2 {
+		t.Fatalf("expected a separate cache entry per cluster, got %d commands", proc.commandCount())
+	}
+}
+
 func TestSnapshotWorldSingleflight(t *testing.T) {
 	svc, proc, resolver, _, _ := setupService(t, "Master")
 	// Cache avoids a late-starting goroutine issuing a second command after the
@@ -414,6 +435,8 @@ func TestOnlineAggregatePreservesSuccessfulWorlds(t *testing.T) {
 
 func TestListPlayersFilters(t *testing.T) {
 	svc, proc, resolver, db, _ := setupService(t, "Master")
+	// Persisted-list assertions run without live worlds to avoid snapshot waits.
+	proc.setRunning("Cluster_1", "Master", false)
 	now := time.Now()
 	rows := []any{
 		&model.Connect{KuId: "KU_1", Name: "Alice", SteamId: "111", Ip: "10.0.0.1", ClusterName: "Cluster_1"},
@@ -463,6 +486,7 @@ func TestListPlayersFilters(t *testing.T) {
 	}
 
 	// Online/offline filter queries running worlds and merges snapshots.
+	proc.setRunning("Cluster_1", "Master", true)
 	logPath := resolver.ServerLogPath("Cluster_1", "Master")
 	payload := snapshotJSON(t, PlayerSnapshot{KuID: "KU_1", Name: "Alice", Prefab: "wilson"})
 	proc.hook = func(cluster, world, command string) error {
@@ -482,6 +506,122 @@ func TestListPlayersFilters(t *testing.T) {
 		if item.KuID == "KU_1" {
 			t.Fatalf("online player matched offline filter: %+v", item)
 		}
+	}
+}
+
+func TestListPlayersMergesSnapshotsBeforeFilterAndSort(t *testing.T) {
+	svc, proc, resolver, db, _ := setupService(t, "Master", "Caves")
+	rows := []any{
+		&model.Connect{KuId: "KU_offline", Name: "Offline", SteamId: "111", ClusterName: "Cluster_1"},
+		&model.PlayerOperation{KuID: "KU_offline", Name: "Offline", Action: "set_godmode", WorldUUID: "Master", ClusterName: "Cluster_1", Status: "confirmed"},
+		&model.Connect{KuId: "KU_caves", Name: "CavesDweller", SteamId: "222", ClusterName: "Cluster_1"},
+		&model.PlayerOperation{KuID: "KU_caves", Name: "CavesDweller", Action: "set_godmode", WorldUUID: "Master", ClusterName: "Cluster_1", Status: "confirmed"},
+	}
+	for _, row := range rows {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	if err := os.WriteFile(resolver.AdminlistPath("Cluster_1"), []byte("KU_admin\n"), 0o644); err != nil {
+		t.Fatalf("adminlist: %v", err)
+	}
+
+	payloads := map[string]string{
+		"Master": snapshotJSON(t,
+			PlayerSnapshot{KuID: "KU_online", Name: "Online", Prefab: "wilson"},
+			PlayerSnapshot{KuID: "KU_admin", Name: "OnlineAdmin", Prefab: "wx78"},
+		),
+		"Caves": snapshotJSON(t,
+			PlayerSnapshot{KuID: "KU_caves", Name: "CavesDweller", Prefab: "willow"},
+		),
+	}
+	proc.hook = func(cluster, world, command string) error {
+		ridMatch := ridPattern.FindStringSubmatch(command)
+		if len(ridMatch) != 2 {
+			return fmt.Errorf("request id not found in command")
+		}
+		logPath := resolver.ServerLogPath(cluster, world)
+		payload := payloads[world]
+		go func() {
+			_ = writeMarker(logPath, ridMatch[1], payload)
+		}()
+		return nil
+	}
+
+	items, total, err := svc.ListPlayers(context.Background(), PlayerFilter{})
+	if err != nil {
+		t.Fatalf("default list: %v", err)
+	}
+	if total != 4 || len(items) != 4 {
+		t.Fatalf("default list total=%d items=%+v", total, items)
+	}
+	byKuID := make(map[string]Identity, len(items))
+	for _, item := range items {
+		byKuID[item.KuID] = item
+	}
+	if !byKuID["KU_online"].Online || byKuID["KU_online"].WorldUUID != "Master" {
+		t.Fatalf("KU_online = %+v", byKuID["KU_online"])
+	}
+	if !byKuID["KU_admin"].Online || byKuID["KU_admin"].WorldUUID != "Master" || !hasRole(byKuID["KU_admin"].Roles, "admin") {
+		t.Fatalf("KU_admin = %+v", byKuID["KU_admin"])
+	}
+	if !byKuID["KU_caves"].Online || byKuID["KU_caves"].WorldUUID != "Caves" || byKuID["KU_caves"].LastWorld != "Master" {
+		t.Fatalf("KU_caves = %+v", byKuID["KU_caves"])
+	}
+	if byKuID["KU_offline"].Online || byKuID["KU_offline"].WorldUUID != "" || byKuID["KU_offline"].LastWorld != "Master" {
+		t.Fatalf("KU_offline = %+v", byKuID["KU_offline"])
+	}
+	for i := range 3 {
+		if !items[i].Online {
+			t.Fatalf("expected online players first, got %+v", items)
+		}
+	}
+	if items[3].KuID != "KU_offline" || items[3].Online {
+		t.Fatalf("expected offline player last, got %+v", items)
+	}
+	if commands := proc.commandCount(); commands != 2 {
+		t.Fatalf("snapshot commands = %d, want 2", commands)
+	}
+	// Repeated default list calls reuse the existing snapshot cache.
+	if _, _, err := svc.ListPlayers(context.Background(), PlayerFilter{}); err != nil {
+		t.Fatalf("cached list: %v", err)
+	}
+	if commands := proc.commandCount(); commands != 2 {
+		t.Fatalf("snapshot commands after cached list = %d, want 2", commands)
+	}
+
+	adminItems, total, err := svc.ListPlayers(context.Background(), PlayerFilter{Status: "admin"})
+	if err != nil || total != 1 || len(adminItems) != 1 || adminItems[0].KuID != "KU_admin" || !adminItems[0].Online {
+		t.Fatalf("admin filter items=%+v total=%d err=%v", adminItems, total, err)
+	}
+	onlineItems, total, err := svc.ListPlayers(context.Background(), PlayerFilter{Status: "online"})
+	if err != nil || total != 3 || len(onlineItems) != 3 {
+		t.Fatalf("online filter items=%+v total=%d err=%v", onlineItems, total, err)
+	}
+	offlineItems, total, err := svc.ListPlayers(context.Background(), PlayerFilter{Status: "offline"})
+	if err != nil || total != 1 || len(offlineItems) != 1 || offlineItems[0].KuID != "KU_offline" {
+		t.Fatalf("offline filter items=%+v total=%d err=%v", offlineItems, total, err)
+	}
+	masterItems, total, err := svc.ListPlayers(context.Background(), PlayerFilter{World: "Master"})
+	if err != nil || total != 3 || len(masterItems) != 3 {
+		t.Fatalf("master world items=%+v total=%d err=%v", masterItems, total, err)
+	}
+	for _, item := range masterItems {
+		if item.KuID == "KU_caves" {
+			t.Fatalf("online caves player matched master world filter: %+v", item)
+		}
+	}
+	cavesItems, total, err := svc.ListPlayers(context.Background(), PlayerFilter{World: "Caves"})
+	if err != nil || total != 1 || len(cavesItems) != 1 || cavesItems[0].KuID != "KU_caves" {
+		t.Fatalf("caves world items=%+v total=%d err=%v", cavesItems, total, err)
+	}
+	masterOnline, total, err := svc.ListPlayers(context.Background(), PlayerFilter{Status: "online", World: "Master"})
+	if err != nil || total != 2 || len(masterOnline) != 2 {
+		t.Fatalf("master online items=%+v total=%d err=%v", masterOnline, total, err)
+	}
+	masterOffline, total, err := svc.ListPlayers(context.Background(), PlayerFilter{Status: "offline", World: "Master"})
+	if err != nil || total != 1 || len(masterOffline) != 1 || masterOffline[0].KuID != "KU_offline" {
+		t.Fatalf("master offline items=%+v total=%d err=%v", masterOffline, total, err)
 	}
 }
 

@@ -66,16 +66,33 @@ func v2ContainerFail(c *gin.Context, err error) {
 	}
 }
 
+func v2ContainerCluster(c *gin.Context) (string, bool) {
+	clusterName := strings.TrimSpace(pkgcontext.GetClusterName(c))
+	if clusterName == "" {
+		response.Fail(c, apperrors.Internal("集群上下文未初始化", nil))
+		return "", false
+	}
+	return clusterName, true
+}
+
 func (h *V2ContainerHandler) Status(c *gin.Context) {
 	if !h.available(c) {
 		return
 	}
-	status := h.runtime.Status(c.Request.Context(), pkgcontext.GetClusterName(c))
+	clusterName, ok := v2ContainerCluster(c)
+	if !ok {
+		return
+	}
+	status := h.runtime.Status(c.Request.Context(), clusterName)
 	response.OK(c, status)
 }
 
 func (h *V2ContainerHandler) Logs(c *gin.Context) {
 	if !h.available(c) {
+		return
+	}
+	clusterName, ok := v2ContainerCluster(c)
+	if !ok {
 		return
 	}
 	levelName := strings.TrimSpace(c.Query("levelName"))
@@ -95,7 +112,7 @@ func (h *V2ContainerHandler) Logs(c *gin.Context) {
 	if tail > 1000 {
 		tail = 1000
 	}
-	logs, err := h.runtime.Logs(c.Request.Context(), pkgcontext.GetClusterName(c), levelName, tail)
+	logs, err := h.runtime.Logs(c.Request.Context(), clusterName, levelName, tail)
 	if err != nil {
 		v2ContainerFail(c, err)
 		return
@@ -140,7 +157,10 @@ func (h *V2ContainerHandler) Action(c *gin.Context) {
 		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "无效的 levelName"))
 		return
 	}
-	clusterName := pkgcontext.GetClusterName(c)
+	clusterName, ok := v2ContainerCluster(c)
+	if !ok {
+		return
+	}
 	var err error
 	switch action {
 	case "start":

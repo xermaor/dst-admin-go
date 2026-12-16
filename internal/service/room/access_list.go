@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	apperrors "dst-admin-go/internal/platform/errors"
+	"dst-admin-go/internal/service/dstConfig"
 )
 
 const (
@@ -38,17 +39,17 @@ func (s *Service) accessListSpec(list string) (accessListSpec, string, bool) {
 	return accessListSpec{}, "", false
 }
 
-func (s *Service) listFilePath(list string) string {
+func (s *Service) listFilePath(list, clusterName string) string {
 	if s.resolver == nil {
 		return ""
 	}
 	switch list {
 	case listAdmins:
-		return s.resolver.AdminlistPath(s.clusterName)
+		return s.resolver.AdminlistPath(clusterName)
 	case listWhitelist:
-		return s.resolver.WhitelistPath(s.clusterName)
+		return s.resolver.WhitelistPath(clusterName)
 	case listBlacklist:
-		return s.resolver.BlacklistPath(s.clusterName)
+		return s.resolver.BlacklistPath(clusterName)
 	}
 	return ""
 }
@@ -106,8 +107,8 @@ func validateListItems(items []string) ([]string, map[string]string) {
 	return out, nil
 }
 
-func (s *Service) accessListUpdatedAt(list string) string {
-	path := s.listFilePath(list)
+func (s *Service) accessListUpdatedAt(list, clusterName string) string {
+	path := s.listFilePath(list, clusterName)
 	if path == "" {
 		return ""
 	}
@@ -134,7 +135,8 @@ func (s *Service) GetAccessList(ctx context.Context, list string) (AccessListDTO
 	if !ok {
 		return AccessListDTO{}, "", invalidListError()
 	}
-	raw, err := spec.get(s.clusterName)
+	clusterName := dstConfig.ClusterFor(ctx, s.cluster)
+	raw, err := spec.get(clusterName)
 	if err != nil {
 		return AccessListDTO{}, "", apperrors.Internal("读取名单失败", err)
 	}
@@ -144,7 +146,7 @@ func (s *Service) GetAccessList(ctx context.Context, list string) (AccessListDTO
 		List:      list,
 		Items:     items,
 		ETag:      etag,
-		UpdatedAt: s.accessListUpdatedAt(list),
+		UpdatedAt: s.accessListUpdatedAt(list, clusterName),
 	}, etag, nil
 }
 
@@ -165,8 +167,9 @@ func (s *Service) UpdateAccessList(ctx context.Context, list, expectedETag strin
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	clusterName := dstConfig.ClusterFor(ctx, s.cluster)
 
-	currentRaw, err := spec.get(s.clusterName)
+	currentRaw, err := spec.get(clusterName)
 	if err != nil {
 		return AccessListDTO{}, "", apperrors.Internal("读取名单失败", err)
 	}
@@ -185,13 +188,13 @@ func (s *Service) UpdateAccessList(ctx context.Context, list, expectedETag strin
 		return AccessListDTO{}, "", err
 	}
 
-	path := s.listFilePath(list)
+	path := s.listFilePath(list, clusterName)
 	if path != "" {
 		if err := s.backupFile(path, list+".txt"); err != nil {
 			return AccessListDTO{}, "", apperrors.Internal("备份名单失败", err)
 		}
 	}
-	if err := spec.put(s.clusterName, cleaned); err != nil {
+	if err := spec.put(clusterName, cleaned); err != nil {
 		return AccessListDTO{}, "", apperrors.Internal("保存名单失败", err)
 	}
 
@@ -202,14 +205,14 @@ func (s *Service) UpdateAccessList(ctx context.Context, list, expectedETag strin
 		"added":   added,
 		"removed": removed,
 	})
-	s.recordAudit(ctx, actor, "room.access_list.update", fileName, string(auditDetail), requestID)
+	s.recordAudit(ctx, clusterName, actor, "room.access_list.update", fileName, string(auditDetail), requestID)
 
 	etag := hashLines(cleaned)
 	return AccessListDTO{
 		List:      list,
 		Items:     cleaned,
 		ETag:      etag,
-		UpdatedAt: s.accessListUpdatedAt(list),
+		UpdatedAt: s.accessListUpdatedAt(list, clusterName),
 	}, etag, nil
 }
 

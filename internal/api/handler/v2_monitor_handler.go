@@ -202,6 +202,7 @@ func (h *V2MonitorHandler) Stream(c *gin.Context) {
 	heartbeat := time.NewTicker(monitorHeartbeatInterval)
 	defer heartbeat.Stop()
 
+	lastSeq := snap.Seq
 	for {
 		select {
 		case <-ctx.Done():
@@ -210,6 +211,13 @@ func (h *V2MonitorHandler) Stream(c *gin.Context) {
 			if !ok {
 				return
 			}
+			// The baseline snapshot already includes every event up to its
+			// sequence. Never replay older events after it, otherwise the client
+			// cursor and state regress to pre-snapshot samples.
+			if ev.Seq <= lastSeq {
+				continue
+			}
+			lastSeq = ev.Seq
 			env := monitor.SSEEnvelope{
 				Epoch:   snap.Epoch,
 				Seq:     ev.Seq,

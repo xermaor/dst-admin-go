@@ -312,6 +312,94 @@ func TestTickWorldMetricsUptimeAndOfflineAlert(t *testing.T) {
 	}
 }
 
+func TestStoppedWorldClearsPlayersAndPublishesEmptySnapshot(t *testing.T) {
+	clock := newTestClock()
+	svc := newTestService()
+	svc.now = clock.Now
+	defer svc.Hub().Close()
+	proc := newFakeProcess()
+	svc.gameProc = proc
+	svc.worldsProvider = func() []levelConfig.LevelInfo {
+		return []levelConfig.LevelInfo{{
+			IsMaster:  true,
+			LevelName: "Master",
+			Uuid:      "Master",
+			ServerIni: levelConfig.ServerIni{IsMaster: true},
+		}}
+	}
+	proc.running["Master"] = true
+	svc.tickWorld(context.Background())
+
+	player := playerstate.PlayerSnapshot{KuID: "KU_a", Name: "Alice"}
+	svc.applyPlayerSnapshots([]playerstate.WorldSnapshot{{
+		WorldUUID: "Master",
+		Players:   []playerstate.PlayerSnapshot{player},
+	}}, clock.Now())
+	snap := svc.Snapshot(context.Background())
+	if len(snap.Players) != 1 || len(snap.Players[0].Players) != 1 || snap.Worlds[0].PlayersOnline != 1 {
+		t.Fatalf("before stop players = %+v worlds = %+v", snap.Players, snap.Worlds)
+	}
+
+	sub, err := svc.Hub().Subscribe(svc.Scope(), []string{"world", "players"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+
+	proc.mu.Lock()
+	proc.running["Master"] = false
+	proc.mu.Unlock()
+	clock.Advance(5 * time.Second)
+	svc.tickWorld(context.Background())
+
+	var sawEmptyPlayers, sawStoppedWorld bool
+	for range 2 {
+		ev := recvHubEvent(t, sub.C)
+		switch ev.Topic {
+		case "world":
+			var state WorldState
+			if err := json.Unmarshal(ev.Payload, &state); err != nil {
+				t.Fatal(err)
+			}
+			if !state.Running && state.PlayersOnline == 0 {
+				sawStoppedWorld = true
+			}
+		case "players":
+			var payload PlayersSnapshot
+			if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.WorldUUID == "Master" && len(payload.Players) == 0 {
+				sawEmptyPlayers = true
+			}
+		}
+	}
+	if !sawStoppedWorld || !sawEmptyPlayers {
+		t.Fatalf("stopped world events missing: world=%v players=%v", sawStoppedWorld, sawEmptyPlayers)
+	}
+
+	snap = svc.Snapshot(context.Background())
+	if len(snap.Players) != 0 {
+		t.Fatalf("stopped world retained players: %+v", snap.Players)
+	}
+	if len(snap.Worlds) != 1 || snap.Worlds[0].PlayersOnline != 0 {
+		t.Fatalf("stopped world playersOnline = %+v", snap.Worlds)
+	}
+	history := svc.WorldHistory("Master")
+	if len(history) == 0 || history[len(history)-1].PlayersOnline != 0 {
+		t.Fatalf("world history retained stale players: %+v", history)
+	}
+
+	// A stopped world must ignore samples that were captured before it stopped.
+	svc.applyPlayerSnapshots([]playerstate.WorldSnapshot{{
+		WorldUUID: "Master",
+		Players:   []playerstate.PlayerSnapshot{player},
+	}}, clock.Now())
+	if got := len(svc.Snapshot(context.Background()).Players); got != 0 {
+		t.Fatalf("stale sample restored players for stopped world: %d", got)
+	}
+}
+
 func TestSamplerStartStopAndSystemTopic(t *testing.T) {
 	svc := newTestService()
 	defer svc.Hub().Close()

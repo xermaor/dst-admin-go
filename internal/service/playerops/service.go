@@ -17,6 +17,7 @@ import (
 	"dst-admin-go/internal/platform/audit"
 	"dst-admin-go/internal/platform/config"
 	apperrors "dst-admin-go/internal/platform/errors"
+	"dst-admin-go/internal/platform/idempotency"
 	"dst-admin-go/internal/platform/jobs"
 	"dst-admin-go/internal/platform/validate"
 	"dst-admin-go/internal/service/dstConfig"
@@ -30,7 +31,6 @@ import (
 
 const (
 	defaultClusterName = "Cluster_1"
-	idempotencyTTL     = 24 * time.Hour
 	defaultVerifyWait  = 2500 * time.Millisecond
 	defaultVerifyPoll  = 150 * time.Millisecond
 	operationPath      = "/api/v2/players/operations"
@@ -156,14 +156,17 @@ func (s *Service) Execute(ctx context.Context, req OperationRequest, actor, requ
 	if len(key) > 128 {
 		return OperationResponse{}, 0, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "Idempotency-Key 过长")
 	}
-	cluster := s.clusterName()
-	scope := "v2:playerops:" + cluster + ":" + actor
-	internalKey := scope + ":" + key
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
+	ctx = dstConfig.WithCluster(ctx, cluster)
+	scope, internalKey := idempotency.ScopedKey(cluster, actor, key)
 	hash, err := requestHash(req)
 	if err != nil {
 		return OperationResponse{}, 0, apperrors.Internal("请求摘要计算失败", err)
 	}
 
+	if err := idempotency.CleanupExpired(s.db.WithContext(ctx)); err != nil {
+		return OperationResponse{}, 0, apperrors.Internal("清理过期幂等记录失败", err)
+	}
 	var existing model.IdempotencyRecord
 	err = s.db.WithContext(ctx).Where("key = ?", internalKey).First(&existing).Error
 	if err == nil {
@@ -284,7 +287,7 @@ func (s *Service) executeAsync(ctx context.Context, req OperationRequest, meta A
 			RequestHash: hash,
 			Scope:       scope,
 			JobID:       created.ID,
-			ExpiresAt:   time.Now().Add(idempotencyTTL),
+			ExpiresAt:   time.Now().Add(idempotency.TTL),
 		}
 		return tx.Create(rec).Error
 	})
@@ -299,7 +302,7 @@ func (s *Service) executeAsync(ctx context.Context, req OperationRequest, meta A
 	}
 
 	jobID := job.ID
-	task := s.batchTask(req, meta, params, actor, requestID, jobID)
+	task := s.batchTask(req, meta, params, actor, requestID, cluster, jobID)
 	if err := s.runner.Submit(jobID, task); err != nil {
 		_ = s.jobs.Fail(context.Background(), jobID, apperrors.ERR_INTERNAL, "提交玩家操作任务失败: "+err.Error(), nil)
 		return OperationResponse{}, 0, apperrors.Internal("提交玩家操作任务失败", err)
@@ -308,8 +311,9 @@ func (s *Service) executeAsync(ctx context.Context, req OperationRequest, meta A
 	return OperationResponse{Results: []OperationResult{}, JobID: &id}, http.StatusAccepted, nil
 }
 
-func (s *Service) batchTask(req OperationRequest, meta ActionMeta, params map[string]any, actor, requestID string, jobID uint) worker.Task {
+func (s *Service) batchTask(req OperationRequest, meta ActionMeta, params map[string]any, actor, requestID, cluster string, jobID uint) worker.Task {
 	return func(jobCtx context.Context) (any, error) {
+		jobCtx = dstConfig.WithCluster(jobCtx, cluster)
 		total := len(req.PlayerIDs)
 		results := make([]OperationResult, 0, total)
 		confirmed, failed, submitted := 0, 0, 0
@@ -345,37 +349,16 @@ func (s *Service) batchTask(req OperationRequest, meta ActionMeta, params map[st
 }
 
 func (s *Service) executeSync(ctx context.Context, req OperationRequest, meta ActionMeta, params map[string]any, actor, requestID, cluster, scope, internalKey, hash string) (OperationResponse, int, error) {
-	var replayRec *model.IdempotencyRecord
-	txErr := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var existing model.IdempotencyRecord
-		err := tx.Where("key = ?", internalKey).First(&existing).Error
-		if err == nil {
-			copied := existing
-			replayRec = &copied
-			return nil
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		rec := &model.IdempotencyRecord{
-			Key:         internalKey,
-			Method:      http.MethodPost,
-			Path:        operationPath,
-			Status:      0,
-			RequestHash: hash,
-			Scope:       scope,
-			ExpiresAt:   time.Now().Add(idempotencyTTL),
-		}
-		return tx.Create(rec).Error
-	})
-	if txErr != nil {
-		if existing, err := s.fetchExisting(ctx, internalKey); err == nil && existing != nil {
-			return s.replay(ctx, existing, hash)
-		}
-		return OperationResponse{}, 0, apperrors.Internal("创建幂等记录失败", txErr)
+	rec := &model.IdempotencyRecord{
+		Key: internalKey, Method: http.MethodPost, Path: operationPath,
+		RequestHash: hash, Scope: scope, ExpiresAt: time.Now().Add(idempotency.TTL),
 	}
-	if replayRec != nil {
-		return s.replay(ctx, replayRec, hash)
+	previous, err := idempotency.Reserve(s.db.WithContext(ctx), rec)
+	if err != nil {
+		return OperationResponse{}, 0, apperrors.Internal("创建幂等记录失败", err)
+	}
+	if previous != nil {
+		return s.replay(ctx, previous, hash)
 	}
 
 	res := s.executeTarget(ctx, req, meta, params, req.PlayerIDs[0], actor, requestID, 0)
@@ -384,14 +367,7 @@ func (s *Service) executeSync(ctx context.Context, req OperationRequest, meta Ac
 	if err != nil {
 		return OperationResponse{}, 0, apperrors.Internal("序列化操作结果失败", err)
 	}
-	if err := s.db.WithContext(ctx).Model(&model.IdempotencyRecord{}).
-		Where("key = ?", internalKey).
-		Updates(map[string]any{
-			"status":        http.StatusOK,
-			"response_body": string(body),
-			"content_type":  "application/json",
-			"expires_at":    time.Now().Add(idempotencyTTL),
-		}).Error; err != nil {
+	if err := idempotency.Complete(s.db, rec.ID, http.StatusOK, "application/json", string(body), 0); err != nil {
 		return OperationResponse{}, 0, apperrors.Internal("更新幂等记录失败", err)
 	}
 	return resp, http.StatusOK, nil
@@ -694,7 +670,7 @@ func (s *Service) persistOutcome(ctx context.Context, req OperationRequest, meta
 	paramsJSON, _ := json.Marshal(params)
 	op := &model.PlayerOperation{
 		Operator:    actor,
-		ClusterName: s.clusterName(),
+		ClusterName: dstConfig.ClusterFor(ctx, s.clusterName),
 		WorldUUID:   req.WorldUUID,
 		KuID:        kuID,
 		SteamID:     outcome.SteamID,
@@ -723,7 +699,7 @@ func (s *Service) persistOutcome(ctx context.Context, req OperationRequest, meta
 	if s.audits != nil {
 		detail := validate.Trim(fmt.Sprintf("%s params=%s reason=%s", meta.ID, string(paramsJSON), req.Reason), 512)
 		entry := audit.Entry{
-			ClusterName: s.clusterName(),
+			ClusterName: dstConfig.ClusterFor(ctx, s.clusterName),
 			Actor:       actor,
 			Action:      "player.op." + meta.ID,
 			Target:      kuID,
@@ -748,7 +724,7 @@ func (s *Service) History(ctx context.Context, filter OperationFilter) ([]model.
 		ctx = context.Background()
 	}
 	page, pageSize := validate.Pagination(filter.Page, filter.PageSize)
-	cluster := s.clusterName()
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
 	q := s.db.WithContext(ctx).Model(&model.PlayerOperation{}).
 		Where("(cluster_name = ? OR cluster_name = '' OR cluster_name IS NULL)", cluster)
 	if filter.Operator != "" {

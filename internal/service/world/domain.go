@@ -41,16 +41,18 @@ const (
 
 // WorldDTO is the API representation of a world (level).
 type WorldDTO struct {
-	Uuid          string `json:"uuid"`
-	Name          string `json:"name"`
-	IsMaster      bool   `json:"isMaster"`
-	Running       bool   `json:"running"`
-	Status        string `json:"status"`
-	Port          uint   `json:"port"`
-	PlayersOnline int    `json:"playersOnline"`
-	ModsEnabled   int    `json:"modsEnabled"`
-	RuntimeMode   string `json:"runtimeMode"`
-	Exists        bool   `json:"exists"`
+	Uuid            string  `json:"uuid"`
+	Name            string  `json:"name"`
+	IsMaster        bool    `json:"isMaster"`
+	Running         bool    `json:"running"`
+	Status          string  `json:"status"`
+	Port            uint    `json:"port"`
+	PlayersOnline   int     `json:"playersOnline"`
+	ModsEnabled     int     `json:"modsEnabled"`
+	RuntimeMode     string  `json:"runtimeMode"`
+	LastRuntimeMode string  `json:"lastRuntimeMode,omitempty"`
+	ActualMode      *string `json:"actualMode"`
+	Exists          bool    `json:"exists"`
 }
 
 // WorldConfigDTO carries raw world config files plus their content version.
@@ -100,6 +102,7 @@ type TemplateDTO struct {
 	Path        string `json:"path"`
 	IsMaster    bool   `json:"isMaster"`
 	Description string `json:"description"`
+	CanApply    bool   `json:"canApply"`
 }
 
 // SaveSummaryDTO summarizes a world save directory.
@@ -157,19 +160,18 @@ func (s *DomainService) dataDir() string {
 	return "."
 }
 
-func (s *DomainService) levelList() []levelConfig.LevelInfo {
+func (s *DomainService) levelList(cluster string) []levelConfig.LevelInfo {
 	if s.levelSvc == nil {
 		return nil
 	}
-	return s.levelSvc.GetLevelList(s.clusterName())
+	return s.levelSvc.GetLevelList(cluster)
 }
 
-func (s *DomainService) resolveLevel(id string) (string, levelConfig.LevelInfo, error) {
-	cluster := s.clusterName()
+func (s *DomainService) resolveClusterLevel(cluster, id string) (string, levelConfig.LevelInfo, error) {
 	if strings.TrimSpace(id) == "" {
 		return cluster, levelConfig.LevelInfo{}, apperrors.NotFound(apperrors.ERR_NOT_FOUND, "世界不存在")
 	}
-	for _, lv := range s.levelList() {
+	for _, lv := range s.levelList(cluster) {
 		if !validate.SafeName(lv.Uuid) {
 			continue
 		}
@@ -178,6 +180,20 @@ func (s *DomainService) resolveLevel(id string) (string, levelConfig.LevelInfo, 
 		}
 	}
 	return cluster, levelConfig.LevelInfo{}, apperrors.NotFound(apperrors.ERR_NOT_FOUND, "世界不存在: "+id)
+}
+
+func (s *DomainService) runningState(cluster string, lv levelConfig.LevelInfo) (bool, error) {
+	if s.gameProc == nil {
+		return false, errors.New("游戏进程服务未初始化")
+	}
+	if !validate.SafeName(lv.Uuid) {
+		return false, errors.New("无效的世界 UUID")
+	}
+	running, err := s.gameProc.Status(cluster, lv.Uuid)
+	if err != nil {
+		return false, fmt.Errorf("查询世界运行状态失败: %w", err)
+	}
+	return running, nil
 }
 
 func (s *DomainService) isRunning(cluster string, lv levelConfig.LevelInfo) bool {
@@ -197,24 +213,37 @@ func (s *DomainService) toDTO(cluster string, lv levelConfig.LevelInfo) WorldDTO
 	if running {
 		status = "running"
 	}
+	runtimeMode := lv.RuntimeMode
+	if runtimeMode == "" {
+		runtimeMode = "game"
+	}
+	var actualMode *string
+	if running {
+		if mode, ok := game.ActualRuntimeMode(cluster, lv.Uuid); ok {
+			copyMode := mode
+			actualMode = &copyMode
+		}
+	}
 	return WorldDTO{
-		Uuid:          lv.Uuid,
-		Name:          lv.LevelName,
-		IsMaster:      lv.IsMaster || lv.Uuid == "Master",
-		Running:       running,
-		Status:        status,
-		Port:          lv.ServerIni.ServerPort,
-		PlayersOnline: 0,
-		ModsEnabled:   0,
-		RuntimeMode:   "game",
-		Exists:        true,
+		Uuid:            lv.Uuid,
+		Name:            lv.LevelName,
+		IsMaster:        lv.IsMaster || lv.Uuid == "Master",
+		Running:         running,
+		Status:          status,
+		Port:            lv.ServerIni.ServerPort,
+		PlayersOnline:   0,
+		ModsEnabled:     0,
+		RuntimeMode:     runtimeMode,
+		LastRuntimeMode: lv.LastRuntimeMode,
+		ActualMode:      actualMode,
+		Exists:          true,
 	}
 }
 
 // List returns all configured worlds with runtime status.
 func (s *DomainService) List(ctx context.Context) ([]WorldDTO, error) {
-	cluster := s.clusterName()
-	levels := s.levelList()
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
+	levels := s.levelList(cluster)
 	out := make([]WorldDTO, 0, len(levels))
 	for _, lv := range levels {
 		if !validate.SafeName(lv.Uuid) {
@@ -227,7 +256,7 @@ func (s *DomainService) List(ctx context.Context) ([]WorldDTO, error) {
 
 // Get returns a single world matched by uuid or name.
 func (s *DomainService) Get(ctx context.Context, uuid string) (WorldDTO, error) {
-	cluster, lv, err := s.resolveLevel(uuid)
+	cluster, lv, err := s.resolveClusterLevel(dstConfig.ClusterFor(ctx, s.clusterName), uuid)
 	if err != nil {
 		return WorldDTO{}, err
 	}
@@ -289,7 +318,7 @@ func (s *DomainService) readConfig(cluster string, lv levelConfig.LevelInfo) (Wo
 
 // GetConfig returns raw config files and their ETag.
 func (s *DomainService) GetConfig(ctx context.Context, uuid string) (WorldConfigDTO, string, error) {
-	cluster, lv, err := s.resolveLevel(uuid)
+	cluster, lv, err := s.resolveClusterLevel(dstConfig.ClusterFor(ctx, s.clusterName), uuid)
 	if err != nil {
 		return WorldConfigDTO{}, "", err
 	}
@@ -339,7 +368,7 @@ func backupTimestamp() string {
 // an optimistic-concurrency ETag check. It returns the updated config, the new
 // ETag, and the names of changed fields.
 func (s *DomainService) UpdateConfig(ctx context.Context, uuid, expectedETag string, req WorldConfigUpdate, actor, requestID string) (WorldConfigDTO, string, []string, error) {
-	cluster, lv, err := s.resolveLevel(uuid)
+	cluster, lv, err := s.resolveClusterLevel(dstConfig.ClusterFor(ctx, s.clusterName), uuid)
 	if err != nil {
 		return WorldConfigDTO{}, "", nil, err
 	}
@@ -437,7 +466,7 @@ func (s *DomainService) UpdateConfig(ctx context.Context, uuid, expectedETag str
 	if detail == "" {
 		detail = "no changes"
 	}
-	s.recordAudit(context.Background(), actor, "world.config.update", lv.Uuid, detail, "succeeded", "", requestID)
+	s.recordAudit(context.Background(), cluster, actor, "world.config.update", lv.Uuid, detail, "succeeded", "", requestID)
 
 	return updated, updated.ETag, diff, nil
 }
@@ -455,11 +484,18 @@ func (s *DomainService) Preflight(ctx context.Context, uuid, action string) (Pre
 	if !validPreflightAction(action) {
 		return PreflightDTO{}, apperrors.Unprocessable(apperrors.ERR_INVALID_ACTION, "不支持的世界操作: "+action)
 	}
-	cluster, lv, err := s.resolveLevel(uuid)
+	cluster, lv, err := s.resolveClusterLevel(dstConfig.ClusterFor(ctx, s.clusterName), uuid)
 	if err != nil {
 		return PreflightDTO{}, err
 	}
 	running := s.isRunning(cluster, lv)
+	if action == "clean" || action == "delete" {
+		strictRunning, stateErr := s.runningState(cluster, lv)
+		if stateErr != nil {
+			return PreflightDTO{}, apperrors.Internal("查询世界运行状态失败", stateErr)
+		}
+		running = strictRunning
+	}
 	dto := s.toDTO(cluster, lv)
 
 	blockers := []Issue{}
@@ -516,7 +552,7 @@ func (s *DomainService) Preflight(ctx context.Context, uuid, action string) (Pre
 	}, nil
 }
 
-func (s *DomainService) recordAudit(ctx context.Context, actor, action, target, detail, result, errorCode, requestID string) {
+func (s *DomainService) recordAudit(ctx context.Context, cluster, actor, action, target, detail, result, errorCode, requestID string) {
 	if s.audits == nil {
 		return
 	}
@@ -524,7 +560,7 @@ func (s *DomainService) recordAudit(ctx context.Context, actor, action, target, 
 		ctx = context.Background()
 	}
 	_ = s.audits.Record(ctx, audit.Entry{
-		ClusterName: s.clusterName(),
+		ClusterName: cluster,
 		Actor:       actor,
 		Action:      action,
 		Target:      target,
@@ -561,6 +597,7 @@ func (s *DomainService) submitJob(job *model.OperationJob, task worker.Task) err
 func (s *DomainService) Create(ctx context.Context, req CreateWorldRequest, actor, requestID string) (*model.OperationJob, error) {
 	req.Name = strings.TrimSpace(req.Name)
 	req.Uuid = strings.TrimSpace(req.Uuid)
+	req.Template = strings.TrimSpace(req.Template)
 	if !validate.SafeName(req.Name) {
 		return nil, apperrors.Unprocessable(apperrors.ERR_INVALID_PARAMS, "无效的世界名称")
 	}
@@ -585,8 +622,8 @@ func (s *DomainService) Create(ctx context.Context, req CreateWorldRequest, acto
 		return nil, apperrors.Internal("任务服务未初始化", nil)
 	}
 
-	cluster := s.clusterName()
-	for _, lv := range s.levelList() {
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
+	for _, lv := range s.levelList(cluster) {
 		if lv.LevelName == req.Name {
 			return nil, apperrors.WithDetails(
 				apperrors.Conflict(errAlreadyExists, "世界名称已存在: "+req.Name),
@@ -602,6 +639,14 @@ func (s *DomainService) Create(ctx context.Context, req CreateWorldRequest, acto
 	}
 
 	req.Port = port
+	var tpl *resolvedWorldTemplate
+	if req.Template != "" {
+		loaded, loadErr := loadWorldTemplate(req.Template, req.IsMaster)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		tpl = &loaded
+	}
 	detail, _ := json.Marshal(req)
 	job, err := s.jobs.Create(ctx, jobs.CreateRequest{
 		Kind:        "world.create",
@@ -616,7 +661,9 @@ func (s *DomainService) Create(ctx context.Context, req CreateWorldRequest, acto
 	}
 
 	var ini levelConfig.ServerIni
-	if req.IsMaster {
+	if tpl != nil && tpl.ServerIni != nil {
+		ini = *tpl.ServerIni
+	} else if req.IsMaster {
 		ini = levelConfig.NewMasterServerIni()
 	} else {
 		ini = levelConfig.NewCavesServerIni()
@@ -624,6 +671,16 @@ func (s *DomainService) Create(ctx context.Context, req CreateWorldRequest, acto
 	ini.Name = req.Name
 	ini.ServerPort = port
 	ini.IsMaster = req.IsMaster
+	levelData := "return {}"
+	modData := "return {}"
+	if tpl != nil {
+		if tpl.HasLevelData {
+			levelData = tpl.LevelDataOverride
+		}
+		if tpl.HasModOverrides {
+			modData = tpl.ModOverrides
+		}
+	}
 
 	task := func(taskCtx context.Context) (any, error) {
 		bg := context.Background()
@@ -633,17 +690,17 @@ func (s *DomainService) Create(ctx context.Context, req CreateWorldRequest, acto
 			IsMaster:          req.IsMaster,
 			LevelName:         req.Name,
 			Uuid:              req.Uuid,
-			Leveldataoverride: "return {}",
-			Modoverrides:      "return {}",
+			Leveldataoverride: levelData,
+			Modoverrides:      modData,
 			ServerIni:         ini,
 		}
 		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "create", Progress: 50, Message: "创建世界文件"})
 		if err := s.levelSvc.CreateLevel(cluster, &lv); err != nil {
-			s.recordAudit(bg, actor, "world.create", req.Name, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+			s.recordAudit(bg, cluster, actor, "world.create", req.Name, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 			return nil, err
 		}
 		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "finalize", Progress: 90, Message: "完成创建"})
-		s.recordAudit(bg, actor, "world.create", lv.Uuid, "created", "succeeded", "", requestID)
+		s.recordAudit(bg, cluster, actor, "world.create", lv.Uuid, "created", "succeeded", "", requestID)
 		return map[string]any{
 			"world": map[string]any{
 				"uuid":     lv.Uuid,
@@ -699,11 +756,15 @@ func (s *DomainService) backupWorldDir(cluster, levelUuid string) (string, error
 
 // Delete starts a job that backs up and removes a world.
 func (s *DomainService) Delete(ctx context.Context, uuid, confirmName, actor, requestID string) (*model.OperationJob, error) {
-	cluster, lv, err := s.resolveLevel(uuid)
+	cluster, lv, err := s.resolveClusterLevel(dstConfig.ClusterFor(ctx, s.clusterName), uuid)
 	if err != nil {
 		return nil, err
 	}
-	if s.isRunning(cluster, lv) {
+	running, err := s.runningState(cluster, lv)
+	if err != nil {
+		return nil, apperrors.Internal("查询世界运行状态失败", err)
+	}
+	if running {
 		return nil, apperrors.Conflict(apperrors.ERR_GAME_RUNNING, "世界正在运行，无法删除")
 	}
 	confirmName = strings.TrimSpace(confirmName)
@@ -735,23 +796,41 @@ func (s *DomainService) Delete(ctx context.Context, uuid, confirmName, actor, re
 		bg := context.Background()
 		unlock, err := luajit.AcquireInstallLock(taskCtx, s.cfg, s.dstCfg)
 		if err != nil {
-			s.recordAudit(bg, actor, "world.delete", levelUUID, err.Error(), "failed", jobErrorCode(err), requestID)
+			s.recordAudit(bg, cluster, actor, "world.delete", levelUUID, err.Error(), "failed", jobErrorCode(err), requestID)
 			return nil, err
 		}
 		defer unlock()
+		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "inspect", Progress: 10, Message: "检查世界状态"})
+		_, currentLv, resolveErr := s.resolveClusterLevel(cluster, levelUUID)
+		if resolveErr != nil {
+			s.recordAudit(bg, cluster, actor, "world.delete", levelUUID, resolveErr.Error(), "failed", jobErrorCode(resolveErr), requestID)
+			return nil, resolveErr
+		}
+		levelName = currentLv.LevelName
+		running, stateErr := s.runningState(cluster, currentLv)
+		if stateErr != nil {
+			appErr := apperrors.Internal("查询世界运行状态失败", stateErr)
+			s.recordAudit(bg, cluster, actor, "world.delete", levelUUID, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+		if running {
+			appErr := apperrors.Conflict(apperrors.ERR_GAME_RUNNING, "世界正在运行，无法删除")
+			s.recordAudit(bg, cluster, actor, "world.delete", levelUUID, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
 		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "backup", Progress: 20, Message: "备份世界目录"})
 		backupDir, err := s.backupWorldDir(cluster, levelUUID)
 		if err != nil {
-			s.recordAudit(bg, actor, "world.delete", levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+			s.recordAudit(bg, cluster, actor, "world.delete", levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 			return nil, err
 		}
 		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "delete", Progress: 60, Message: "删除世界"})
 		if err := s.levelSvc.DeleteLevel(cluster, levelUUID); err != nil {
-			s.recordAudit(bg, actor, "world.delete", levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+			s.recordAudit(bg, cluster, actor, "world.delete", levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 			return nil, err
 		}
 		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "finalize", Progress: 90, Message: "完成删除"})
-		s.recordAudit(bg, actor, "world.delete", levelUUID, "backup="+backupDir, "succeeded", "", requestID)
+		s.recordAudit(bg, cluster, actor, "world.delete", levelUUID, "backup="+backupDir, "succeeded", "", requestID)
 		return map[string]any{
 			"worldUuid": levelUUID,
 			"name":      levelName,
@@ -806,12 +885,18 @@ func (s *DomainService) Action(ctx context.Context, uuid, action, actor, request
 	if !validWorldAction(action) {
 		return nil, apperrors.Unprocessable(apperrors.ERR_INVALID_ACTION, "不支持的世界操作: "+action)
 	}
-	cluster, lv, err := s.resolveLevel(uuid)
+	cluster, lv, err := s.resolveClusterLevel(dstConfig.ClusterFor(ctx, s.clusterName), uuid)
 	if err != nil {
 		return nil, err
 	}
-	if action == "clean" && s.isRunning(cluster, lv) {
-		return nil, apperrors.Conflict(apperrors.ERR_GAME_RUNNING, "世界正在运行，无法清理存档")
+	if action == "clean" {
+		running, stateErr := s.runningState(cluster, lv)
+		if stateErr != nil {
+			return nil, apperrors.Internal("查询世界运行状态失败", stateErr)
+		}
+		if running {
+			return nil, apperrors.Conflict(apperrors.ERR_GAME_RUNNING, "世界正在运行，无法清理存档")
+		}
 	}
 	if s.jobs == nil {
 		return nil, apperrors.Internal("任务服务未初始化", nil)
@@ -836,7 +921,7 @@ func (s *DomainService) Action(ctx context.Context, uuid, action, actor, request
 		bg := context.Background()
 		unlock, err := luajit.AcquireInstallLock(taskCtx, s.cfg, s.dstCfg)
 		if err != nil {
-			s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", jobErrorCode(err), requestID)
+			s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", jobErrorCode(err), requestID)
 			return nil, err
 		}
 		defer unlock()
@@ -849,69 +934,245 @@ func (s *DomainService) Action(ctx context.Context, uuid, action, actor, request
 		case "start":
 			if s.gameProc == nil {
 				err := errors.New("游戏进程服务未初始化")
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "start", Progress: 40, Message: "启动世界"})
 			if err := s.gameProc.Start(cluster, levelUUID); err != nil {
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 		case "stop":
 			if s.gameProc == nil {
 				err := errors.New("游戏进程服务未初始化")
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "stop", Progress: 40, Message: "停止世界"})
 			if err := s.gameProc.Stop(cluster, levelUUID); err != nil {
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 		case "restart":
 			if s.gameProc == nil {
 				err := errors.New("游戏进程服务未初始化")
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "prepare", Progress: 10, Message: "准备重启世界"})
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "stop", Progress: 25, Message: "停止世界"})
 			if err := s.gameProc.Stop(cluster, levelUUID); err != nil {
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "wait", Progress: 45, Message: "等待世界停止"})
 			if err := s.waitStopped(taskCtx, cluster, levelUUID, 500*time.Millisecond, 90*time.Second); err != nil {
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_ACTION_TIMEOUT, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_ACTION_TIMEOUT, requestID)
 				return nil, err
 			}
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "start", Progress: 70, Message: "启动世界"})
 			if err := s.gameProc.Start(cluster, levelUUID); err != nil {
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 		case "clean":
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "inspect", Progress: 10, Message: "检查世界状态"})
-			if s.isRunning(cluster, lv) {
+			_, currentLv, resolveErr := s.resolveClusterLevel(cluster, levelUUID)
+			if resolveErr != nil {
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, resolveErr.Error(), "failed", jobErrorCode(resolveErr), requestID)
+				return nil, resolveErr
+			}
+			levelName = currentLv.LevelName
+			running, stateErr := s.runningState(cluster, currentLv)
+			if stateErr != nil {
+				appErr := apperrors.Internal("查询世界运行状态失败", stateErr)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				return nil, appErr
+			}
+			if running {
 				appErr := apperrors.Conflict(apperrors.ERR_GAME_RUNNING, "世界正在运行，无法清理存档")
-				s.recordAudit(bg, actor, auditAction, levelUUID, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, appErr.Message, "failed", appErr.ErrorCode, requestID)
 				return nil, appErr
 			}
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "backup", Progress: 35, Message: "备份世界目录"})
 			backupDir, err := s.backupWorldDir(cluster, levelUUID)
 			if err != nil {
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 			_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "clean", Progress: 70, Message: "清理世界存档"})
 			if err := s.levelSvc.CleanLevel(cluster, levelUUID); err != nil {
-				s.recordAudit(bg, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+				s.recordAudit(bg, cluster, actor, auditAction, levelUUID, err.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
 				return nil, err
 			}
 			result["backup"] = backupDir
 		}
 		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "finalize", Progress: 90, Message: "完成"})
-		s.recordAudit(bg, actor, auditAction, levelUUID, action, "succeeded", "", requestID)
+		s.recordAudit(bg, cluster, actor, auditAction, levelUUID, action, "succeeded", "", requestID)
+		return result, nil
+	}
+	if err := s.submitJob(job, task); err != nil {
+		return nil, err
+	}
+	return job, nil
+}
+
+// ApplyPreinstall starts a job that stops the cluster, backs up its save, and
+// replaces the cluster directory with the selected preinstall template.
+func (s *DomainService) ApplyPreinstall(ctx context.Context, name, actor, requestID string) (*model.OperationJob, error) {
+	name = strings.TrimSpace(name)
+	templatePath, err := resolveTemplatePath(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateClusterTemplate(templatePath); err != nil {
+		return nil, err
+	}
+	if s.resolver == nil {
+		return nil, apperrors.Internal("路径解析服务未初始化", nil)
+	}
+	if s.jobs == nil {
+		return nil, apperrors.Internal("任务服务未初始化", nil)
+	}
+	if s.gameProc == nil {
+		return nil, apperrors.Internal("游戏进程服务未初始化", nil)
+	}
+
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
+	job, err := s.jobs.Create(ctx, jobs.CreateRequest{
+		Kind:        "preinstall.apply",
+		ClusterName: cluster,
+		Target:      name,
+		TargetID:    name,
+		Operator:    actor,
+		Detail:      "apply template " + name,
+	})
+	if err != nil {
+		return nil, apperrors.Internal("创建模板应用任务失败", err)
+	}
+
+	clusterPath := s.resolver.ClusterPath(cluster)
+	task := func(taskCtx context.Context) (any, error) {
+		bg := context.Background()
+		unlock, err := luajit.AcquireInstallLock(taskCtx, s.cfg, s.dstCfg)
+		if err != nil {
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, err.Error(), "failed", jobErrorCode(err), requestID)
+			return nil, err
+		}
+		defer unlock()
+
+		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "stop", Progress: 10, Message: "停止当前集群世界"})
+		if err := s.gameProc.StopAll(cluster); err != nil {
+			appErr := apperrors.Internal("停止世界失败，未替换存档", err)
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+		for _, lv := range s.levelList(cluster) {
+			if !validate.SafeName(lv.Uuid) {
+				continue
+			}
+			running, stateErr := s.runningState(cluster, lv)
+			if stateErr != nil {
+				appErr := apperrors.Internal("查询世界运行状态失败", stateErr)
+				s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				return nil, appErr
+			}
+			if running {
+				appErr := apperrors.Conflict(apperrors.ERR_GAME_RUNNING, "世界仍在运行，未替换存档: "+lv.LevelName)
+				s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				return nil, appErr
+			}
+		}
+
+		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "backup", Progress: 30, Message: "备份当前存档"})
+		backupPath := ""
+		if info, statErr := os.Stat(clusterPath); statErr == nil {
+			if !info.IsDir() {
+				appErr := apperrors.Internal("集群存档路径不是目录", nil)
+				s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				return nil, appErr
+			}
+			backupPath, err = s.backupClusterDir(cluster, clusterPath)
+			if err != nil {
+				appErr := apperrors.Internal("备份当前存档失败，未替换存档", err)
+				s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				return nil, appErr
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			appErr := apperrors.Internal("读取集群存档失败", statErr)
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+
+		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "stage", Progress: 55, Message: "准备模板文件"})
+		parentDir := filepath.Dir(clusterPath)
+		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+			appErr := apperrors.Internal("创建集群目录失败", err)
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+		tmpParent, err := os.MkdirTemp(parentDir, ".preinstall-*")
+		if err != nil {
+			appErr := apperrors.Internal("创建临时目录失败", err)
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+		keepOriginal := false
+		defer func() {
+			if !keepOriginal {
+				_ = os.RemoveAll(tmpParent)
+			}
+		}()
+
+		staged := filepath.Join(tmpParent, "cluster")
+		if err := fsutil.CopyDir(templatePath, staged); err != nil {
+			appErr := apperrors.Internal("复制模板失败", err)
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+		if err := validateClusterTemplate(staged); err != nil {
+			appErr := apperrors.Internal("复制模板失败: 模板不完整", err)
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+		if _, statErr := os.Stat(clusterPath); statErr == nil {
+			if err := restorePreservedClusterFiles(clusterPath, staged); err != nil {
+				appErr := apperrors.Internal("保留原有集群名单失败", err)
+				s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				return nil, appErr
+			}
+		}
+
+		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "replace", Progress: 80, Message: "替换集群存档"})
+		oldPath := ""
+		if _, statErr := os.Stat(clusterPath); statErr == nil {
+			oldPath = filepath.Join(tmpParent, "old")
+			if err := os.Rename(clusterPath, oldPath); err != nil {
+				appErr := apperrors.Internal("替换模板失败: 无法移走旧存档", err)
+				s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+				return nil, appErr
+			}
+		}
+		if err := os.Rename(staged, clusterPath); err != nil {
+			if oldPath != "" {
+				if rollbackErr := os.Rename(oldPath, clusterPath); rollbackErr != nil {
+					keepOriginal = true
+					s.recordAudit(bg, cluster, actor, "world.template.apply", name, rollbackErr.Error(), "failed", apperrors.ERR_INTERNAL, requestID)
+					return nil, apperrors.Internal("恢复存档失败，原存档保留在 "+oldPath, rollbackErr)
+				}
+			}
+			appErr := apperrors.Internal("替换模板失败", err)
+			s.recordAudit(bg, cluster, actor, "world.template.apply", name, appErr.Message, "failed", appErr.ErrorCode, requestID)
+			return nil, appErr
+		}
+
+		_ = s.jobs.UpdateProgress(bg, job.ID, jobs.ProgressUpdate{Stage: "finalize", Progress: 95, Message: "完成模板应用"})
+		result := map[string]any{
+			"template": name,
+			"cluster":  cluster,
+			"backup":   backupPath,
+		}
+		s.recordAudit(bg, cluster, actor, "world.template.apply", name, "cluster="+cluster, "succeeded", "", requestID)
 		return result, nil
 	}
 	if err := s.submitJob(job, task); err != nil {
@@ -923,13 +1184,13 @@ func (s *DomainService) Action(ctx context.Context, uuid, action, actor, request
 // PreinstallTemplates lists available preinstall world templates.
 func (s *DomainService) PreinstallTemplates(ctx context.Context) ([]TemplateDTO, error) {
 	templates := []TemplateDTO{}
-	dir := filepath.Join("static", "preinstall")
+	dir := preinstallTemplatesDir
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return templates, nil
 		}
-		return templates, nil
+		return nil, apperrors.Internal("读取预装模板失败", err)
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -945,6 +1206,7 @@ func (s *DomainService) PreinstallTemplates(ctx context.Context) ([]TemplateDTO,
 			Path:        p,
 			IsMaster:    false,
 			Description: readTemplateDescription(p),
+			CanApply:    validateClusterTemplate(p) == nil,
 		})
 	}
 	return templates, nil
@@ -969,7 +1231,7 @@ func readTemplateDescription(dir string) string {
 
 // SaveSummary reports save directory statistics for a world.
 func (s *DomainService) SaveSummary(ctx context.Context, uuid string) (SaveSummaryDTO, error) {
-	cluster, lv, err := s.resolveLevel(uuid)
+	cluster, lv, err := s.resolveClusterLevel(dstConfig.ClusterFor(ctx, s.clusterName), uuid)
 	if err != nil {
 		return SaveSummaryDTO{}, err
 	}

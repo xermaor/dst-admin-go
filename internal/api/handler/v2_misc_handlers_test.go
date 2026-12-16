@@ -113,7 +113,7 @@ func v2MiscSetup(t *testing.T) (*gin.Engine, *gorm.DB) {
 		}()
 		NewV2ModsHandler(modSvc, modDownloadSvc, dstCfg).RegisterProtected(g)
 		NewV2BackupHandler(backupSvc, saveHealthSvc, dstCfg, auditSvc).RegisterProtected(g)
-		NewV2AutomationHandler(scheduleSvc, autoCheckSvc, patchSvc, jobsSvc, auditSvc).RegisterProtected(g)
+		NewV2AutomationHandler(scheduleSvc, autoCheckSvc, patchSvc, jobsSvc, dstCfg, auditSvc).RegisterProtected(g)
 	}()
 	return r, db
 }

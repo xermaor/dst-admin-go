@@ -161,16 +161,25 @@ func (h *V2RuntimeHandler) StreamLogs(c *gin.Context) {
 	c.Writer.WriteHeaderNow()
 	c.Writer.Flush()
 
-	linesCh := make(chan string, 256)
+	type streamEvent struct {
+		name    string
+		payload any
+	}
+	eventsCh := make(chan streamEvent, 256)
 	errCh := make(chan error, 1)
+	sendEvent := func(ev streamEvent) error {
+		select {
+		case eventsCh <- ev:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	go func() {
-		errCh <- h.svc.FollowLogs(ctx, uuid, lines, func(line string) error {
-			select {
-			case linesCh <- line:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		errCh <- h.svc.FollowLogsWithSnapshot(ctx, uuid, lines, func(snapshot serviceruntime.LogTailDTO) error {
+			return sendEvent(streamEvent{name: "snapshot", payload: snapshot})
+		}, func(line string) error {
+			return sendEvent(streamEvent{name: "log", payload: gin.H{"line": line}})
 		})
 	}()
 
@@ -180,8 +189,8 @@ func (h *V2RuntimeHandler) StreamLogs(c *gin.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case line := <-linesCh:
-			if err := writeSSEEvent(c, "log", gin.H{"line": line}); err != nil {
+		case ev := <-eventsCh:
+			if err := writeSSEEvent(c, ev.name, ev.payload); err != nil {
 				return
 			}
 		case err := <-errCh:

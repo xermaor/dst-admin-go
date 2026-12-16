@@ -1,6 +1,7 @@
 package game
 
 import (
+	"bytes"
 	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/flpatch"
@@ -8,6 +9,7 @@ import (
 	"dst-admin-go/internal/service/moddownload"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -15,6 +17,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	dstX64BinaryName      = "dontstarve_dedicated_server_nullrenderer_x64"
+	dstLegacyLuaJITBinary = "dontstarve_dedicated_server_nullrenderer_x64_luajit"
+	// Keep in sync with internal/luajit launcherPrefixText.
+	managedLauncherPrefix = "#!/bin/sh\n# DST Admin LuaJIT launcher v1\n"
 )
 
 type LinuxProcess struct {
@@ -62,16 +71,19 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	}
 	bin := dstConfig.BaseBin(cluster.Bin)
 	runtimeMode := ""
+	lastRuntimeMode := ""
 	if p.levelConfigUtils != nil {
 		if lc, err := p.levelConfigUtils.GetLevelConfig(clusterName); err == nil {
 			for _, item := range lc.LevelList {
 				if item.File == levelName {
 					runtimeMode = item.RuntimeMode
+					lastRuntimeMode = item.LastRuntimeMode
 					break
 				}
 			}
 		}
 	}
+	effectiveMode := levelConfig.ResolveLaunchRuntimeMode(runtimeMode, lastRuntimeMode, cluster.Bin)
 	dstInstallDir := cluster.Force_install_dir
 	if cluster.Beta == 1 {
 		dstInstallDir = dstInstallDir + "-beta"
@@ -84,22 +96,10 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 		return err
 	}
 	sessionName := p.SessionName(clusterName, levelName)
-	binDir := "bin64"
-	executable := "./dontstarve_dedicated_server_nullrenderer_x64"
-	prefix := []string{}
-	switch bin {
-	case 64:
-	case 100:
-		if runtimeMode == "" {
-			executable += "_luajit"
-		}
-	case 86:
-		prefix = append(prefix, "box86")
-	case 2664:
-		prefix = append(prefix, "box64")
-	default:
-		binDir, executable = "bin", "./dontstarve_dedicated_server_nullrenderer"
-	}
+	target := resolveLinuxLaunchTarget(bin, dstInstallDir, effectiveMode)
+	binDir := target.binDir
+	executable := target.executable
+	prefix := target.prefix
 	args := []string{"-d", "-m", "-S", sessionName}
 	if managed {
 		args = append(args, "env")
@@ -107,14 +107,9 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	}
 	args = append(args, prefix...)
 	args = append(args, executable, "-console", "-cluster", clusterName, "-shard", levelName)
-	if binDir == "bin64" && runtimeMode != "" {
-		switch runtimeMode {
-		case "game":
-			args = append(args, "-lua_vm_type=game")
-		case "luajit":
-			args = append(args, "-lua_vm_type=jit")
-		case "arena-gc":
-			args = append(args, "-lua_vm_type=jit_gen")
+	if binDir == "bin64" && !target.legacyJIT {
+		if vmType := levelConfig.VMTypeFromRuntimeMode(effectiveMode); vmType != "" {
+			args = append(args, "-lua_vm_type="+vmType)
 		}
 	}
 
@@ -131,6 +126,60 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	cmd.Dir = filepath.Join(dstInstallDir, binDir)
 	log.Println("正在启动世界", "cluster:", clusterName, "level:", levelName, "补丁由面板管理:", managed)
 	return cmd.Run()
+}
+
+type linuxLaunchTarget struct {
+	binDir     string
+	executable string
+	prefix     []string
+	legacyJIT  bool
+}
+
+func resolveLinuxLaunchTarget(baseBin int, installDir, effectiveMode string) linuxLaunchTarget {
+	target := linuxLaunchTarget{
+		binDir:     "bin64",
+		executable: "./" + dstX64BinaryName,
+	}
+	switch baseBin {
+	case 64, 100:
+	case 86:
+		target.prefix = []string{"box86"}
+	case 2664:
+		target.prefix = []string{"box64"}
+	default:
+		target.binDir = "bin"
+		target.executable = "./dontstarve_dedicated_server_nullrenderer"
+		return target
+	}
+	x64Path := filepath.Join(installDir, "bin64", dstX64BinaryName)
+	legacyPath := filepath.Join(installDir, "bin64", dstLegacyLuaJITBinary)
+	// The managed v2 launcher replaces the x64 entry point and execs the
+	// original binary as x64_1. Only prefer the legacy v1 _luajit binary when
+	// the managed launcher is not installed and LuaJIT is requested.
+	if (baseBin == 64 || baseBin == 100) && effectiveMode == levelConfig.RuntimeModeLuaJIT &&
+		!isManagedLauncher(x64Path) && isRegularFile(legacyPath) {
+		target.executable = "./" + dstLegacyLuaJITBinary
+		target.legacyJIT = true
+	}
+	return target
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func isManagedLauncher(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	header := make([]byte, len(managedLauncherPrefix))
+	if _, err := io.ReadFull(f, header); err != nil {
+		return false
+	}
+	return bytes.Equal(header, []byte(managedLauncherPrefix))
 }
 
 func (p *LinuxProcess) shutdownLevel(clusterName, levelName string) error {

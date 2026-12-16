@@ -20,6 +20,7 @@ const (
 // directories and world port availability.
 func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 	checks := make([]HealthCheck, 0, 8)
+	clusterName := s.cluster()
 
 	add := func(id, name, status, message string, fixable bool) {
 		checks = append(checks, HealthCheck{
@@ -35,7 +36,7 @@ func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 	if s.resolver == nil {
 		add("config", "房间配置", checkStatusError, "路径解析服务未初始化", false)
 	} else {
-		path := s.resolver.ClusterIniPath(s.clusterName)
+		path := s.resolver.ClusterIniPath(clusterName)
 		data, err := os.ReadFile(path)
 		switch {
 		case os.IsNotExist(err):
@@ -46,7 +47,7 @@ func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 			if len(strings.TrimSpace(string(data))) == 0 {
 				add("config", "房间配置", checkStatusWarn, "cluster.ini 为空", true)
 			} else if s.gameCfg != nil {
-				if _, perr := s.gameCfg.GetClusterIni(s.clusterName); perr != nil {
+				if _, perr := s.gameCfg.GetClusterIni(clusterName); perr != nil {
 					add("config", "房间配置", checkStatusError, "cluster.ini 解析失败: "+perr.Error(), false)
 				} else {
 					add("config", "房间配置", checkStatusOK, "cluster.ini 可读", true)
@@ -61,7 +62,7 @@ func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 	if s.resolver == nil {
 		add("writable", "集群目录权限", checkStatusError, "路径解析服务未初始化", false)
 	} else {
-		dir := s.resolver.ClusterPath(s.clusterName)
+		dir := s.resolver.ClusterPath(clusterName)
 		info, err := os.Stat(dir)
 		if err != nil || !info.IsDir() {
 			add("writable", "集群目录权限", checkStatusError, "集群目录不存在: "+dir, false)
@@ -78,7 +79,7 @@ func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 	// 3. Save health report.
 	if s.saveHealth == nil {
 		add("save-health", "存档健康", checkStatusWarn, "存档健康服务未初始化", false)
-	} else if report, err := s.saveHealth.Check(s.clusterName); err != nil {
+	} else if report, err := s.saveHealth.Check(clusterName); err != nil {
 		add("save-health", "存档健康", checkStatusError, err.Error(), false)
 	} else if !report.Healthy {
 		msg := strings.Join(report.Issues, "; ")
@@ -93,7 +94,7 @@ func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 	}
 
 	// 4/5. World directories and port conflicts.
-	worlds := s.worlds()
+	worlds := s.worldsFor(clusterName)
 	if len(worlds) == 0 {
 		add("world-dirs", "世界目录", checkStatusWarn, "未发现世界", false)
 	}
@@ -103,7 +104,7 @@ func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 		if s.resolver == nil {
 			add(dirID, "世界目录 "+label, checkStatusError, "路径解析服务未初始化", false)
 		} else {
-			dir := filepath.Join(s.resolver.ClusterPath(s.clusterName), lv.Uuid)
+			dir := filepath.Join(s.resolver.ClusterPath(clusterName), lv.Uuid)
 			if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 				add(dirID, "世界目录 "+label, checkStatusError, "世界目录不存在: "+dir, false)
 			} else {
@@ -122,7 +123,7 @@ func (s *Service) Health(ctx context.Context) (HealthDTO, error) {
 		}
 		running := false
 		if s.gameProc != nil {
-			if ok, err := s.gameProc.Status(s.clusterName, lv.Uuid); err == nil {
+			if ok, err := s.gameProc.Status(clusterName, lv.Uuid); err == nil {
 				running = ok
 			}
 		}

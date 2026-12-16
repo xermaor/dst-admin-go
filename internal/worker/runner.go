@@ -57,14 +57,35 @@ func (r *Runner) Start(ctx context.Context) {
 // the runner is not started or already stopped; the caller should then fail or
 // leave the job pending for reconciliation.
 func (r *Runner) Submit(jobID uint, task Task) error {
+	return r.SubmitWithCleanup(jobID, task, nil)
+}
+
+// SubmitWithCleanup is like Submit but owns cleanup until the job is fully
+// finished. cleanup runs exactly once when submission fails, when a queued job
+// is cancelled before its task starts, or after the task exits. Tasks must not
+// run cleanup themselves.
+func (r *Runner) SubmitWithCleanup(jobID uint, task Task, cleanup func()) error {
+	var cleanupOnce sync.Once
+	runCleanup := func() {
+		if cleanup != nil {
+			cleanupOnce.Do(cleanup)
+		}
+	}
 	r.mu.Lock()
 	if !r.started {
 		r.mu.Unlock()
+		runCleanup()
 		return stderrors.New("worker runner not started")
 	}
 	if r.stopped {
 		r.mu.Unlock()
+		runCleanup()
 		return stderrors.New("worker runner stopped")
+	}
+	if _, exists := r.active[jobID]; exists {
+		r.mu.Unlock()
+		runCleanup()
+		return stderrors.New("job already active")
 	}
 	base := r.ctx
 	jobCtx, jobCancel := context.WithCancel(base)
@@ -74,33 +95,51 @@ func (r *Runner) Submit(jobID uint, task Task) error {
 
 	go func() {
 		defer r.wg.Done()
+		// Retain the ID until the terminal write finishes to reject duplicate
+		// submissions, but stop advertising an active task before publishing it.
+		finish := func() {
+			runCleanup()
+			r.mu.Lock()
+			r.active[jobID] = nil
+			r.mu.Unlock()
+		}
 		defer func() {
+			if recover() != nil {
+				finish()
+				_ = r.jobs.Fail(context.Background(), jobID, apperrors.ERR_INTERNAL, "任务执行异常", nil)
+			}
 			jobCancel()
 			r.mu.Lock()
 			delete(r.active, jobID)
 			r.mu.Unlock()
-			if rec := recover(); rec != nil {
-				_ = r.jobs.Fail(context.Background(), jobID, apperrors.ERR_INTERNAL, "任务执行异常", nil)
-			}
 		}()
 
 		select {
 		case r.sem <- struct{}{}:
 		case <-jobCtx.Done():
-			_ = r.jobs.Cancel(context.Background(), jobID)
+			finish()
+			_ = r.jobs.AcknowledgeCancel(context.Background(), jobID)
 			return
 		}
 		defer func() { <-r.sem }()
 
+		if jobCtx.Err() != nil {
+			finish()
+			_ = r.jobs.AcknowledgeCancel(context.Background(), jobID)
+			return
+		}
 		if err := r.jobs.Start(jobCtx, jobID); err != nil {
+			finish()
+			_ = r.jobs.AcknowledgeCancel(context.Background(), jobID)
 			return
 		}
 		result, err := task(jobCtx)
+		finish()
 		if err != nil {
-			if appErr, ok := apperrors.As(err); ok {
+			if jobCtx.Err() != nil || stderrors.Is(err, context.Canceled) {
+				_ = r.jobs.AcknowledgeCancel(context.Background(), jobID)
+			} else if appErr, ok := apperrors.As(err); ok {
 				_ = r.jobs.Fail(context.Background(), jobID, appErr.ErrorCode, appErr.Message, nil)
-			} else if stderrors.Is(err, context.Canceled) {
-				_ = r.jobs.Cancel(context.Background(), jobID)
 			} else {
 				_ = r.jobs.Fail(context.Background(), jobID, apperrors.ERR_INTERNAL, err.Error(), nil)
 			}
@@ -111,8 +150,17 @@ func (r *Runner) Submit(jobID uint, task Task) error {
 	return nil
 }
 
-// Cancel requests cancellation of a running job context. The job row itself is
-// transitioned by the jobs service cancel endpoint as well.
+// Tracks reports whether jobID has an active worker goroutine, including a
+// queued job waiting for a concurrency slot.
+func (r *Runner) Tracks(jobID uint) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active[jobID] != nil
+}
+
+// Cancel requests cancellation of an active job context. The job row must
+// already be transitioned to cancelling by the jobs service; the worker
+// acknowledges the cancellation when it exits.
 func (r *Runner) Cancel(jobID uint) bool {
 	r.mu.Lock()
 	cancel := r.active[jobID]
@@ -143,5 +191,11 @@ func (r *Runner) Stop() {
 func (r *Runner) Active() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.active)
+	count := 0
+	for _, cancel := range r.active {
+		if cancel != nil {
+			count++
+		}
+	}
+	return count
 }

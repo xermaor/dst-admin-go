@@ -9,6 +9,7 @@ import (
 	"dst-admin-go/internal/model"
 	apperrors "dst-admin-go/internal/platform/errors"
 	"dst-admin-go/internal/platform/validate"
+	"dst-admin-go/internal/service/dstConfig"
 )
 
 type timedEvent struct {
@@ -68,6 +69,7 @@ func matchTypeFilter(types map[string]bool, ev Event) bool {
 // History merges PlayerLog, Spawn, Connect, Regenerate and PlayerOperation
 // records for a player into a unified timeline sorted newest first.
 func (s *Service) History(ctx context.Context, kuID string, filter HistoryFilter) ([]Event, int64, error) {
+	cluster := dstConfig.ClusterFor(ctx, s.cluster)
 	_ = ctx
 	ku := strings.TrimSpace(kuID)
 	if !validate.KuID(ku) {
@@ -95,7 +97,7 @@ func (s *Service) History(ctx context.Context, kuID string, filter HistoryFilter
 	}
 
 	var logs []model.PlayerLog
-	if err := s.scopedModel(&model.PlayerLog{}).
+	if err := s.scopedModel(cluster, &model.PlayerLog{}).
 		Where("UPPER(ku_id) = ?", upperKu).
 		Order("created_at ASC").
 		Find(&logs).Error; err != nil {
@@ -118,7 +120,7 @@ func (s *Service) History(ctx context.Context, kuID string, filter HistoryFilter
 	}
 
 	var connects []model.Connect
-	if err := s.scopedModel(&model.Connect{}).
+	if err := s.scopedModel(cluster, &model.Connect{}).
 		Where("UPPER(ku_id) = ?", upperKu).
 		Order("created_at ASC").
 		Find(&connects).Error; err != nil {
@@ -139,7 +141,7 @@ func (s *Service) History(ctx context.Context, kuID string, filter HistoryFilter
 	}
 
 	var ops []model.PlayerOperation
-	if err := s.scopedModel(&model.PlayerOperation{}).
+	if err := s.scopedModel(cluster, &model.PlayerOperation{}).
 		Where("UPPER(ku_id) = ?", upperKu).
 		Order("created_at ASC").
 		Find(&ops).Error; err != nil {
@@ -170,7 +172,7 @@ func (s *Service) History(ctx context.Context, kuID string, filter HistoryFilter
 	// this KuId so distinct KuIds sharing a nickname are never merged.
 	for name := range names {
 		var conflicts int64
-		if err := s.scopedModel(&model.Connect{}).
+		if err := s.scopedModel(cluster, &model.Connect{}).
 			Where("UPPER(name) = ? AND TRIM(COALESCE(ku_id, '')) <> '' AND UPPER(ku_id) <> ?", strings.ToUpper(name), upperKu).
 			Count(&conflicts).Error; err != nil {
 			return nil, 0, apperrors.Internal("读取玩家连接记录失败", err)
@@ -179,7 +181,7 @@ func (s *Service) History(ctx context.Context, kuID string, filter HistoryFilter
 			continue
 		}
 		var spawns []model.Spawn
-		if err := s.scopedModel(&model.Spawn{}).
+		if err := s.scopedModel(cluster, &model.Spawn{}).
 			Where("UPPER(name) = ?", strings.ToUpper(name)).
 			Order("created_at ASC").
 			Find(&spawns).Error; err != nil {
@@ -198,7 +200,7 @@ func (s *Service) History(ctx context.Context, kuID string, filter HistoryFilter
 	}
 
 	var regens []model.Regenerate
-	if err := s.scopedModel(&model.Regenerate{}).
+	if err := s.scopedModel(cluster, &model.Regenerate{}).
 		Order("created_at ASC").
 		Find(&regens).Error; err != nil {
 		return nil, 0, apperrors.Internal("读取世界重生成记录失败", err)

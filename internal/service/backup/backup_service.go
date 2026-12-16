@@ -29,7 +29,8 @@ import (
 	"gorm.io/gorm"
 )
 
-const maxBackupUploadSize = int64(2 << 30) // 2 GiB
+// MaxBackupUploadSize limits the entire multipart request to 2 GiB.
+const MaxBackupUploadSize = int64(2 << 30)
 
 type BackupService struct {
 	db          *gorm.DB
@@ -422,7 +423,7 @@ func isZipBackupName(fileName string) bool {
 }
 
 func (b *BackupService) UploadBackup(c *gin.Context) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBackupUploadSize)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxBackupUploadSize)
 	file, err := c.FormFile("file")
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{

@@ -611,10 +611,7 @@ func (s *Service) submitJob(ctx context.Context, job *model.OperationJob, task w
 		}
 		return errors.New("luajit worker runner is not configured")
 	}
-	if err := s.runner.Submit(job.ID, task); err != nil {
-		if release != nil {
-			release()
-		}
+	if err := s.runner.SubmitWithCleanup(job.ID, task, release); err != nil {
 		_ = s.jobs.Fail(context.Background(), job.ID, errorCode, "提交任务失败", nil)
 		return fmt.Errorf("提交任务失败: %w", err)
 	}
@@ -656,7 +653,6 @@ func (s *Service) ImportURL(ctx context.Context, rawURL, expectedSHA, actor, req
 		return nil, err
 	}
 	task := func(taskCtx context.Context) (any, error) {
-		defer releaseLease()
 		timeoutCtx, cancel := context.WithTimeout(taskCtx, luajitJobTimeout)
 		defer cancel()
 		s.updateProgress(timeoutCtx, job.ID, "prepare", 5, "准备下载安装包", -1, -1)
@@ -739,7 +735,6 @@ func (s *Service) Install(ctx context.Context, releaseID, source, actor, request
 		return nil, err
 	}
 	task := func(taskCtx context.Context) (any, error) {
-		defer releaseLease()
 		timeoutCtx, cancel := context.WithTimeout(taskCtx, luajitJobTimeout)
 		defer cancel()
 		s.updateProgress(timeoutCtx, job.ID, "prepare", 5, "准备安装 LuaJIT2", -1, -1)
@@ -828,7 +823,6 @@ func (s *Service) Uninstall(ctx context.Context, actor, requestID string) (*mode
 		return nil, err
 	}
 	task := func(taskCtx context.Context) (any, error) {
-		defer releaseLease()
 		timeoutCtx, cancel := context.WithTimeout(taskCtx, luajitJobTimeout)
 		defer cancel()
 		s.updateProgress(timeoutCtx, job.ID, "prepare", 5, "准备卸载 LuaJIT2", -1, -1)
@@ -981,7 +975,6 @@ func (s *Service) Rollback(ctx context.Context, actor, requestID string) (*model
 		return nil, err
 	}
 	task := func(taskCtx context.Context) (any, error) {
-		defer releaseLease()
 		timeoutCtx, cancel := context.WithTimeout(taskCtx, luajitJobTimeout)
 		defer cancel()
 		s.updateProgress(timeoutCtx, job.ID, "prepare", 5, "准备回滚 LuaJIT2", -1, -1)
@@ -1041,14 +1034,7 @@ func (s *Service) Rollback(ctx context.Context, actor, requestID string) (*model
 // LegacyModeFromBin maps legacy cluster-level Bin values to a per-world
 // runtimeMode. Unknown values return "".
 func LegacyModeFromBin(bin int) string {
-	switch bin {
-	case 32, 64, 164:
-		return ModeGame
-	case 100, 200:
-		return ModeLuaJIT
-	default:
-		return ""
-	}
+	return levelConfig.LegacyRuntimeModeFromBin(bin)
 }
 
 func isValidMode(mode string) bool {
@@ -1060,16 +1046,7 @@ func isValidMode(mode string) bool {
 }
 
 func vmTypeToMode(vmType string) string {
-	switch strings.ToLower(strings.TrimSpace(vmType)) {
-	case "game":
-		return ModeGame
-	case "jit":
-		return ModeLuaJIT
-	case "jit_gen", "jit-gen":
-		return ModeArenaGC
-	default:
-		return ""
-	}
+	return levelConfig.RuntimeModeFromVMType(vmType)
 }
 
 func (s *Service) clusterName() string {
@@ -1220,6 +1197,11 @@ func (s *Service) Mode(ctx context.Context, worldUUID, mode string) (ModeResult,
 		if actual != "" {
 			copyActual := actual
 			result.ActualMode = &copyActual
+			if actual != storedLast {
+				if err := levelConfig.UpdateLevelRuntimeMode(levelJSON, uuid, "", actual); err == nil {
+					result.LastRuntimeMode = actual
+				}
+			}
 		}
 		result.RestartRequired = actual == "" || actual != mode
 	}

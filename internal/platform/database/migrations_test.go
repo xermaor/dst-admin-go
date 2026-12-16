@@ -190,6 +190,34 @@ func TestMigrateEmptyDBCreatesNoBackup(t *testing.T) {
 	}
 }
 
+func TestVersionedUpgradeRequiresVerifiedBackup(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, filepath.Join(dir, "upgrade.db"))
+	steps := []Migration{createTableMigration(1, "one", "alpha"), createTableMigration(2, "two", "beta")}
+	if err := Migrate(db, steps[:1], MigrateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db, steps, MigrateOptions{BackupDir: filepath.Join(dir, "upgrade.db")}); err == nil || tableExists(t, db, "beta") {
+		t.Fatal("migration must not run when backup creation fails")
+	}
+	opts := MigrateOptions{BackupDir: filepath.Join(dir, "backups")}
+	if err := Migrate(db, steps, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db, steps, opts); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(opts.BackupDir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one backup for one upgrade: %v, %v", files, err)
+	}
+	pre := openTestDB(t, filepath.Join(opts.BackupDir, files[0].Name()))
+	version, err := CurrentVersion(pre)
+	if err != nil || version != 1 || !tableExists(t, pre, "alpha") || tableExists(t, pre, "beta") || !tableExists(t, db, "beta") {
+		t.Fatalf("expected pre-upgrade snapshot at v1, got v%d: %v", version, err)
+	}
+}
+
 func TestMigrateRepeatIsNoOp(t *testing.T) {
 	dir := t.TempDir()
 	db := openTestDB(t, filepath.Join(dir, "repeat.db"))

@@ -4,6 +4,7 @@ import (
 	"dst-admin-go/internal/aicontrol"
 	"dst-admin-go/internal/api/middleware"
 	"dst-admin-go/internal/luajit"
+	rootmiddleware "dst-admin-go/internal/middleware"
 	"dst-admin-go/internal/platform/audit"
 	"dst-admin-go/internal/platform/config"
 	"dst-admin-go/internal/platform/events"
@@ -16,6 +17,7 @@ import (
 	"dst-admin-go/internal/service/backup"
 	"dst-admin-go/internal/service/container"
 	"dst-admin-go/internal/service/dstConfig"
+	"dst-admin-go/internal/service/dstMap"
 	"dst-admin-go/internal/service/fleet"
 	"dst-admin-go/internal/service/flpatch"
 	"dst-admin-go/internal/service/kv"
@@ -23,16 +25,17 @@ import (
 	"dst-admin-go/internal/service/mod"
 	"dst-admin-go/internal/service/moddownload"
 	"dst-admin-go/internal/service/monitor"
-	"dst-admin-go/internal/service/savehealth"
-	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/playerlog"
 	"dst-admin-go/internal/service/playerops"
 	"dst-admin-go/internal/service/playerstate"
-	"dst-admin-go/internal/service/statistics"
 	"dst-admin-go/internal/service/room"
 	"dst-admin-go/internal/service/runtime"
+	"dst-admin-go/internal/service/savehealth"
+	"dst-admin-go/internal/service/schedule"
+	"dst-admin-go/internal/service/statistics"
 	"dst-admin-go/internal/service/webLink"
 	"dst-admin-go/internal/service/world"
+	"dst-admin-go/internal/worker"
 	"time"
 
 	"dst-admin-go/internal/api/handler"
@@ -43,38 +46,40 @@ import (
 
 // Deps carries platform dependencies required by v2 route registration.
 type Deps struct {
-	Cfg       *config.Config
-	DB        *gorm.DB
-	Jobs      *jobs.Service
-	Hub       *sse.Hub
-	Bus       *events.Bus
-	Login     *login.LoginService
-	Leases    *locks.LeaseManager
-	Room      *room.Service
-	Worlds    *world.DomainService
-	Runtime   *runtime.Service
-	LuaJIT    *luajit.Service
-	Players   *playerstate.Service
-	PlayerOps *playerops.Service
-	Monitor   *monitor.Service
-	PlayerLog *playerlog.Service
-	Stats     *statistics.Service
-	Fleet     *fleet.Service
-	Container *container.Runtime
-	WebLink   *webLink.Service
-	KV        *kv.Service
-	AI        *aicontrol.Service
-	Audit     *audit.Service
-	DstConfig dstConfig.Config
-	Mods      *mod.ModService
-	ModDL     *moddownload.Service
-	BackupSvc *backup.BackupService
+	Cfg        *config.Config
+	DB         *gorm.DB
+	Jobs       *jobs.Service
+	Runner     *worker.Runner
+	Maps       *dstMap.Service
+	Hub        *sse.Hub
+	Bus        *events.Bus
+	Login      *login.LoginService
+	Leases     *locks.LeaseManager
+	Room       *room.Service
+	Worlds     *world.DomainService
+	Runtime    *runtime.Service
+	LuaJIT     *luajit.Service
+	Players    *playerstate.Service
+	PlayerOps  *playerops.Service
+	Monitor    *monitor.Service
+	PlayerLog  *playerlog.Service
+	Stats      *statistics.Service
+	Fleet      *fleet.Service
+	Container  *container.Runtime
+	WebLink    *webLink.Service
+	KV         *kv.Service
+	AI         *aicontrol.Service
+	Audit      *audit.Service
+	DstConfig  dstConfig.Config
+	Mods       *mod.ModService
+	ModDL      *moddownload.Service
+	BackupSvc  *backup.BackupService
 	SaveHealth *savehealth.Service
-	Schedule  *schedule.ScheduleService
-	AutoCheck *autoCheck.Service
-	FlPatch   *flpatch.Service
-	StartedAt time.Time
-	Ready     func() (bool, string)
+	Schedule   *schedule.ScheduleService
+	AutoCheck  *autoCheck.Service
+	FlPatch    *flpatch.Service
+	StartedAt  time.Time
+	Ready      func() (bool, string)
 }
 
 // Register installs health probes and the v2 API surface on engine.
@@ -110,10 +115,13 @@ func Register(engine *gin.Engine, deps Deps) {
 
 	protected := v2.Group("")
 	protected.Use(middleware.V2Authentication(deps.Login))
-
+	if deps.DstConfig != nil {
+		protected.Use(rootmiddleware.ClusterMiddleware(deps.DstConfig))
+	}
 	authHandler.RegisterProtected(protected)
+	protected.Use(rootmiddleware.V2Idempotency(deps.DB))
 
-	jobsHandler := handler.NewV2JobsHandler(deps.Jobs)
+	jobsHandler := handler.NewV2JobsHandler(deps.Jobs, deps.Runner)
 	jobsHandler.RegisterProtected(protected)
 
 	startedAt := deps.StartedAt
@@ -137,6 +145,9 @@ func Register(engine *gin.Engine, deps Deps) {
 	}
 	if deps.Worlds != nil {
 		handler.NewV2WorldHandler(deps.Worlds).RegisterProtected(protected)
+	}
+	if deps.Maps != nil {
+		handler.NewV2MapHandler(deps.Maps).RegisterProtected(protected)
 	}
 	if deps.Runtime != nil {
 		handler.NewV2RuntimeHandler(deps.Runtime).RegisterProtected(protected)
@@ -175,7 +186,7 @@ func Register(engine *gin.Engine, deps Deps) {
 		handler.NewV2BackupHandler(deps.BackupSvc, deps.SaveHealth, deps.DstConfig, deps.Audit).RegisterProtected(protected)
 	}
 	if deps.Schedule != nil && deps.AutoCheck != nil && deps.FlPatch != nil {
-		handler.NewV2AutomationHandler(deps.Schedule, deps.AutoCheck, deps.FlPatch, deps.Jobs, deps.Audit).RegisterProtected(protected)
+		handler.NewV2AutomationHandler(deps.Schedule, deps.AutoCheck, deps.FlPatch, deps.Jobs, deps.DstConfig, deps.Audit).RegisterProtected(protected)
 	}
 
 	registerOpenAPI(protected)

@@ -184,7 +184,7 @@ func TestMonitorSSEStreamInitialSnapshotResetAndLiveEvent(t *testing.T) {
 	}
 }
 
-func TestMonitorSSEValidCursorReplaysWithoutReset(t *testing.T) {
+func TestMonitorSSEValidCursorDoesNotReplayPreSnapshotEvents(t *testing.T) {
 	svc := monitor.NewService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	defer svc.Hub().Close()
 	svc.PublishCollectEvent(collect.Event{
@@ -211,15 +211,30 @@ func TestMonitorSSEValidCursorReplaysWithoutReset(t *testing.T) {
 	}()
 
 	waitForSubstring(t, rec, "event: snapshot")
-	waitForSubstring(t, rec, "event: event")
+	// The join event is already part of the baseline snapshot at seq 1 and must
+	// not be replayed after it with the same/older sequence.
 	waitForSubstring(t, rec, `"type":"join"`)
 	body := rec.String()
 	if strings.Contains(body, "event: reset") {
 		t.Fatalf("valid cursor should not send reset:\n%s", body)
 	}
+	if strings.Contains(body, "event: event") {
+		t.Fatalf("pre-snapshot replay regressed the stream:\n%s", body)
+	}
 	wantID := fmt.Sprintf("id: %s:1", svc.Hub().Epoch())
 	if !strings.Contains(body, wantID) {
-		t.Fatalf("valid cursor replay missing id %q:\n%s", wantID, body)
+		t.Fatalf("snapshot baseline missing id %q:\n%s", wantID, body)
+	}
+
+	svc.PublishCollectEvent(collect.Event{
+		Type: "chat", Time: "2026-12-16 10:00:01", WorldUUID: "Master", Name: "Alice", Detail: "after snapshot",
+	})
+	waitForSubstring(t, rec, "event: event")
+	waitForSubstring(t, rec, "after snapshot")
+	finalBody := rec.String()
+	liveID := fmt.Sprintf("id: %s:2", svc.Hub().Epoch())
+	if !strings.Contains(finalBody, liveID) {
+		t.Fatalf("live event missing monotonic id %q:\n%s", liveID, finalBody)
 	}
 }
 

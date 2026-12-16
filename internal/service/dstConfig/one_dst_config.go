@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gorm.io/gorm"
 )
@@ -19,6 +20,13 @@ const DstConfigPath = "dst_config"
 type OneDstConfig struct {
 	db            *gorm.DB
 	dstConfigPath string
+
+	fileMu sync.Mutex
+	saveMu sync.Mutex
+
+	listenersMu    sync.RWMutex
+	listeners      []saveListenerEntry
+	nextListenerID uint64
 }
 
 func NewOneDstConfig(cfg *config.Config, db *gorm.DB) *OneDstConfig {
@@ -63,6 +71,8 @@ func (o *OneDstConfig) kleiBasePath(config DstConfig) string {
 }
 
 func (o *OneDstConfig) GetDstConfig(clusterName string) (DstConfig, error) {
+	o.fileMu.Lock()
+	defer o.fileMu.Unlock()
 	dstConfig := DstConfig{}
 
 	if dstConfigPath := filepath.Dir(o.dstConfigPath); dstConfigPath != "" {
@@ -141,7 +151,46 @@ func (o *OneDstConfig) GetDstConfig(clusterName string) (DstConfig, error) {
 	return dstConfig, nil
 }
 
+func writeConfigAtomic(path string, lines []string) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".dst-config-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	for _, line := range lines {
+		if _, err := tmp.WriteString(line + "\n"); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (o *OneDstConfig) SaveDstConfig(clusterName string, dstConfig DstConfig) error {
+	o.saveMu.Lock()
+	defer o.saveMu.Unlock()
+
 	oldDstConfig, err := o.GetDstConfig(clusterName)
 	if err != nil {
 		return err
@@ -180,7 +229,7 @@ func (o *OneDstConfig) SaveDstConfig(clusterName string, dstConfig DstConfig) er
 		dstConfig.Mod_download_path = oldDstConfig.Mod_download_path
 	}
 
-	err = fileUtils.WriterLnFile(o.dstConfigPath, []string{
+	lines := []string{
 		"steamcmd=" + dstConfig.Steamcmd,
 		"force_install_dir=" + dstConfig.Force_install_dir,
 		"donot_starve_server_directory=" + dstConfig.DoNotStarveServerDirectory,
@@ -192,6 +241,19 @@ func (o *OneDstConfig) SaveDstConfig(clusterName string, dstConfig DstConfig) er
 		"mod_download_path=" + dstConfig.Mod_download_path,
 		"bin=" + strconv.Itoa(dstConfig.Bin),
 		"beta=" + strconv.Itoa(dstConfig.Beta),
-	})
-	return err
+	}
+	o.fileMu.Lock()
+	err = writeConfigAtomic(o.dstConfigPath, lines)
+	o.fileMu.Unlock()
+	if err != nil {
+		return err
+	}
+	updatedDstConfig, err := o.GetDstConfig("")
+	if err != nil {
+		return err
+	}
+	if oldDstConfig != updatedDstConfig {
+		o.notifySave(ConfigChange{Old: oldDstConfig, New: updatedDstConfig})
+	}
+	return nil
 }

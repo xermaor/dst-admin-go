@@ -15,6 +15,7 @@ import (
 	"dst-admin-go/internal/platform/jobs"
 	"dst-admin-go/internal/platform/response"
 	"dst-admin-go/internal/service/autoCheck"
+	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/flpatch"
 	"dst-admin-go/internal/service/schedule"
 
@@ -29,16 +30,19 @@ type V2AutomationHandler struct {
 	autoCheckSvc *autoCheck.Service
 	patchSvc     *flpatch.Service
 	jobsSvc      *jobs.Service
+	dstCfg       dstConfig.Config
 	audits       *audit.Service
 }
 
-// NewV2AutomationHandler constructs a V2AutomationHandler. An optional audit
-// service may be supplied to record write actions.
+// NewV2AutomationHandler constructs a V2AutomationHandler. dstCfg is the
+// fallback source of the active cluster when no cluster middleware context is
+// set; an optional audit service may be supplied to record write actions.
 func NewV2AutomationHandler(
 	scheduleSvc *schedule.ScheduleService,
 	autoCheckSvc *autoCheck.Service,
 	patchSvc *flpatch.Service,
 	jobsSvc *jobs.Service,
+	dstCfg dstConfig.Config,
 	audits ...*audit.Service,
 ) *V2AutomationHandler {
 	h := &V2AutomationHandler{
@@ -46,6 +50,7 @@ func NewV2AutomationHandler(
 		autoCheckSvc: autoCheckSvc,
 		patchSvc:     patchSvc,
 		jobsSvc:      jobsSvc,
+		dstCfg:       dstCfg,
 	}
 	if len(audits) > 0 {
 		h.audits = audits[0]
@@ -259,7 +264,7 @@ func (h *V2AutomationHandler) CreateTask(c *gin.Context) {
 		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "cron 表达式格式错误: "+err.Error()))
 		return
 	}
-	clusterName := v2ClusterName(c, nil)
+	clusterName := v2ClusterName(c, h.dstCfg)
 	task := &model.JobTask{
 		ClusterName:  clusterName,
 		LevelName:    levelName,
@@ -324,12 +329,13 @@ func (h *V2AutomationHandler) DeleteTask(c *gin.Context) {
 		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "jobId 必须是正整数"))
 		return
 	}
+	clusterName := v2ClusterName(c, h.dstCfg)
 	if err := h.scheduleSvc.DeleteJob(jobID); err != nil {
-		v2Audit(h.audits, c, v2ClusterName(c, nil), "task.delete", strconv.Itoa(jobID), "", err)
+		v2Audit(h.audits, c, clusterName, "task.delete", strconv.Itoa(jobID), "", err)
 		automationFail(c, err)
 		return
 	}
-	v2Audit(h.audits, c, v2ClusterName(c, nil), "task.delete", strconv.Itoa(jobID), "", nil)
+	v2Audit(h.audits, c, clusterName, "task.delete", strconv.Itoa(jobID), "", nil)
 	response.OK(c, gin.H{"jobId": jobID, "deleted": true})
 }
 
@@ -377,7 +383,7 @@ func (h *V2AutomationHandler) ListAutoCheck(c *gin.Context) {
 		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "checkType 不能为空"))
 		return
 	}
-	list, err := h.autoCheckSvc.List(v2ClusterName(c, nil), checkType)
+	list, err := h.autoCheckSvc.List(v2ClusterName(c, h.dstCfg), checkType)
 	if err != nil {
 		automationFail(c, err)
 		return
@@ -427,7 +433,7 @@ func (h *V2AutomationHandler) SaveAutoCheck(c *gin.Context) {
 		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "levelName 无效"))
 		return
 	}
-	clusterName := v2ClusterName(c, nil)
+	clusterName := v2ClusterName(c, h.dstCfg)
 	saved, err := h.autoCheckSvc.Save(clusterName, autoCheck.UpdateInput{
 		CheckType:    strings.TrimSpace(payload.CheckType),
 		LevelName:    strings.TrimSpace(payload.LevelName),
@@ -464,7 +470,7 @@ func (h *V2AutomationHandler) DisableAutoCheck(c *gin.Context) {
 		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "uuid 无效"))
 		return
 	}
-	clusterName := v2ClusterName(c, nil)
+	clusterName := v2ClusterName(c, h.dstCfg)
 	types := []string{"LEVEL_DOWN", "UPDATE_GAME", "LEVEL_MOD"}
 	if checkType := strings.TrimSpace(firstV2Query(c, "checkType", "type")); checkType != "" {
 		types = []string{checkType}
@@ -596,7 +602,7 @@ func (h *V2AutomationHandler) FLPatchStatus(c *gin.Context) {
 		response.Fail(c, apperrors.Internal("FL 补丁服务未初始化", nil))
 		return
 	}
-	status, err := h.patchSvc.Get(v2ClusterName(c, nil))
+	status, err := h.patchSvc.Get(v2ClusterName(c, h.dstCfg))
 	if err != nil {
 		flPatchFail(c, err)
 		return
@@ -622,7 +628,7 @@ func (h *V2AutomationHandler) SetFLPatchEnabled(c *gin.Context) {
 		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "enabled 必须是布尔值"))
 		return
 	}
-	clusterName := v2ClusterName(c, nil)
+	clusterName := v2ClusterName(c, h.dstCfg)
 	err := h.patchSvc.SetEnabled(clusterName, *body.Enabled)
 	v2Audit(h.audits, c, clusterName, "flPatch.enable", strconv.FormatBool(*body.Enabled), "", err)
 	if err != nil {
@@ -655,7 +661,7 @@ func (h *V2AutomationHandler) SaveFLPatchConfig(c *gin.Context) {
 	if cpuConfig == nil {
 		cpuConfig = body.CPULegacy
 	}
-	clusterName := v2ClusterName(c, nil)
+	clusterName := v2ClusterName(c, h.dstCfg)
 	err := h.patchSvc.SaveConfig(clusterName, *body.Config, cpuConfig)
 	v2Audit(h.audits, c, clusterName, "flPatch.config", clusterName, "", err)
 	if err != nil {
@@ -674,7 +680,7 @@ func (h *V2AutomationHandler) InstallFLPatch(c *gin.Context) {
 	if !requireV2IdempotencyKey(c) {
 		return
 	}
-	clusterName := v2ClusterName(c, nil)
+	clusterName := v2ClusterName(c, h.dstCfg)
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, flpatch.MaxUpload+(1<<20))
 	if err := c.Request.ParseMultipartForm(1 << 20); err != nil {
 		if c.Request.MultipartForm != nil {

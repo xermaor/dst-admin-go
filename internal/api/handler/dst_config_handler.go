@@ -8,6 +8,7 @@ import (
 	"dst-admin-go/internal/service/dstConfig"
 	"net/http"
 	"runtime"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -88,9 +89,14 @@ func (h *DstConfigHandler) SaveDstConfig(ctx *gin.Context) {
 		})
 		return
 	}
-	clusterPath := h.archive.ClusterPath(config.Cluster)
-	if h.collector != nil {
-		h.collector.ReCollect(clusterPath, config.Cluster)
+	if h.collector != nil && h.archive != nil {
+		clusterName := strings.TrimSpace(config.Cluster)
+		if persisted, getErr := h.dstConfig.GetDstConfig(""); getErr == nil && strings.TrimSpace(persisted.Cluster) != "" {
+			clusterName = strings.TrimSpace(persisted.Cluster)
+		}
+		if clusterName != "" {
+			h.collector.SwitchCluster(h.archive.ClusterPath(clusterName), clusterName)
+		}
 	}
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,

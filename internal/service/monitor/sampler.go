@@ -109,10 +109,43 @@ func (s *Service) tickWorld(ctx context.Context) {
 			s.publishAlertWithCooldown(*alert, cooldown)
 		}
 		s.publish("world", stored)
+		if !stored.Running {
+			if empty, ok := s.clearWorldPlayers(t.UUID, now); ok {
+				s.publish("players", empty)
+			}
+		}
 	}
 	if len(seen) > 0 {
 		s.pruneWorlds(seen)
 	}
+}
+
+// clearWorldPlayers removes stale player state for a world that is no longer
+// running. It returns an empty players snapshot to publish when there was
+// stored state to clear.
+func (s *Service) clearWorldPlayers(worldUUID string, ts time.Time) (PlayersSnapshot, bool) {
+	if s == nil || strings.TrimSpace(worldUUID) == "" {
+		return PlayersSnapshot{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, hadSnapshot := s.players[worldUUID]
+	hadTracking := len(s.playerPrev[worldUUID]) > 0 || len(s.playerMissing[worldUUID]) > 0
+	delete(s.players, worldUUID)
+	delete(s.playerPrev, worldUUID)
+	delete(s.playerMissing, worldUUID)
+	if state, ok := s.worlds[worldUUID]; ok && state.PlayersOnline != 0 {
+		state.PlayersOnline = 0
+		s.worlds[worldUUID] = state
+	}
+	if !hadSnapshot && !hadTracking {
+		return PlayersSnapshot{}, false
+	}
+	return PlayersSnapshot{
+		WorldUUID: worldUUID,
+		Ts:        ts,
+		Players:   []playerstate.PlayerSnapshot{},
+	}, true
 }
 
 func (s *Service) pruneWorlds(seen map[string]bool) {
@@ -149,10 +182,11 @@ func (s *Service) recordWorldSample(ws WorldState, now time.Time) (WorldState, *
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if ps, ok := s.players[ws.UUID]; ok {
-		ws.PlayersOnline = len(ps.Players)
-	} else {
-		ws.PlayersOnline = 0
+	ws.PlayersOnline = 0
+	if ws.Running {
+		if ps, ok := s.players[ws.UUID]; ok {
+			ws.PlayersOnline = len(ps.Players)
+		}
 	}
 	if ws.Running {
 		since, ok := s.runningSince[ws.UUID]
@@ -326,7 +360,25 @@ func (s *Service) tickPlayers(ctx context.Context) {
 	if len(snaps) == 0 {
 		return
 	}
-	s.applyPlayerSnapshots(snaps, s.nowTime())
+	// Drop snapshots for worlds that stopped while the sample was in flight.
+	s.mu.RLock()
+	running := make(map[string]bool, len(s.worlds))
+	for uuid, ws := range s.worlds {
+		running[uuid] = ws.Running
+	}
+	s.mu.RUnlock()
+	fresh := snaps[:0]
+	for _, snap := range snaps {
+		uuid := strings.TrimSpace(snap.WorldUUID)
+		if uuid == "" || !running[uuid] {
+			continue
+		}
+		fresh = append(fresh, snap)
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	s.applyPlayerSnapshots(fresh, s.nowTime())
 }
 
 func playerKey(p playerstate.PlayerSnapshot) string {
@@ -369,7 +421,12 @@ func (s *Service) applyPlayerSnapshots(results []playerstate.WorldSnapshot, ts t
 		if worldUUID == "" {
 			continue
 		}
-		players := append([]playerstate.PlayerSnapshot(nil), ws.Players...)
+		if state, ok := s.worlds[worldUUID]; ok && !state.Running {
+			// Ignore samples that raced with the world stopping.
+			continue
+		}
+		players := make([]playerstate.PlayerSnapshot, len(ws.Players))
+		copy(players, ws.Players)
 		set := make(map[string]struct{}, len(players))
 		for i := range players {
 			if players[i].WorldUUID == "" {

@@ -23,6 +23,7 @@ import (
 	"dst-admin-go/internal/service/backup"
 	"dst-admin-go/internal/service/container"
 	"dst-admin-go/internal/service/dstConfig"
+	"dst-admin-go/internal/service/dstMap"
 	"dst-admin-go/internal/service/fleet"
 	"dst-admin-go/internal/service/flpatch"
 	"dst-admin-go/internal/service/kv"
@@ -30,15 +31,15 @@ import (
 	"dst-admin-go/internal/service/mod"
 	"dst-admin-go/internal/service/moddownload"
 	"dst-admin-go/internal/service/monitor"
-	"dst-admin-go/internal/service/savehealth"
-	"dst-admin-go/internal/service/schedule"
-	"dst-admin-go/internal/service/webLink"
 	"dst-admin-go/internal/service/playerlog"
 	"dst-admin-go/internal/service/playerops"
 	"dst-admin-go/internal/service/playerstate"
-	"dst-admin-go/internal/service/statistics"
 	"dst-admin-go/internal/service/room"
 	"dst-admin-go/internal/service/runtime"
+	"dst-admin-go/internal/service/savehealth"
+	"dst-admin-go/internal/service/schedule"
+	"dst-admin-go/internal/service/statistics"
+	"dst-admin-go/internal/service/webLink"
 	"dst-admin-go/internal/service/world"
 	"dst-admin-go/internal/worker"
 
@@ -58,30 +59,31 @@ type App struct {
 	Login  *login.LoginService
 	Audit  *audit.Service
 	Runner *worker.Runner
+	Maps   *dstMap.Service
 
 	// Domain services reconstructed by the legacy wiring during the migration.
-	Room    *room.Service
-	Worlds  *world.DomainService
-	Runtime *runtime.Service
-	LuaJIT    *luajitcore.Service
-	Players   *playerstate.Service
-	PlayerOps *playerops.Service
-	Monitor   *monitor.Service
-	PlayerLog *playerlog.Service
-	Stats     *statistics.Service
-	Fleet     *fleet.Service
-	Container *container.Runtime
-	WebLink   *webLink.Service
-	KV        *kv.Service
-	AI        *aicontrol.Service
-	DstConfig dstConfig.Config
-	Mods      *mod.ModService
-	ModDL     *moddownload.Service
-	BackupSvc *backup.BackupService
+	Room       *room.Service
+	Worlds     *world.DomainService
+	Runtime    *runtime.Service
+	LuaJIT     *luajitcore.Service
+	Players    *playerstate.Service
+	PlayerOps  *playerops.Service
+	Monitor    *monitor.Service
+	PlayerLog  *playerlog.Service
+	Stats      *statistics.Service
+	Fleet      *fleet.Service
+	Container  *container.Runtime
+	WebLink    *webLink.Service
+	KV         *kv.Service
+	AI         *aicontrol.Service
+	DstConfig  dstConfig.Config
+	Mods       *mod.ModService
+	ModDL      *moddownload.Service
+	BackupSvc  *backup.BackupService
 	SaveHealth *savehealth.Service
-	Schedule  *schedule.ScheduleService
-	AutoCheck *autoCheck.Service
-	FlPatch   *flpatch.Service
+	Schedule   *schedule.ScheduleService
+	AutoCheck  *autoCheck.Service
+	FlPatch    *flpatch.Service
 
 	initErr   error
 	ready     atomic.Bool
@@ -117,36 +119,38 @@ func (a *App) InitErr() error { return a.initErr }
 // Register mounts probes and v2 routes on the supplied engine.
 func (a *App) Register(engine *gin.Engine) {
 	apiRouter.Register(engine, apiRouter.Deps{
-		Cfg:   a.Cfg,
-		DB:    a.DB,
-		Jobs:  a.Jobs,
-		Hub:    a.Hub,
-		Bus:    a.Bus,
-		Login:   a.Login,
-		Leases:  a.Leases,
-		Room:    a.Room,
-		Worlds:  a.Worlds,
-		Runtime: a.Runtime,
-		LuaJIT:    a.LuaJIT,
-		Players:   a.Players,
-		PlayerOps: a.PlayerOps,
-		Monitor:   a.Monitor,
-		PlayerLog: a.PlayerLog,
-		Stats:     a.Stats,
-		Fleet:     a.Fleet,
-		Container: a.Container,
-		WebLink:   a.WebLink,
-		KV:        a.KV,
-		AI:        a.AI,
-		Audit:     a.Audit,
-		DstConfig: a.DstConfig,
-		Mods:      a.Mods,
-		ModDL:     a.ModDL,
-		BackupSvc: a.BackupSvc,
+		Cfg:        a.Cfg,
+		DB:         a.DB,
+		Jobs:       a.Jobs,
+		Runner:     a.Runner,
+		Maps:       a.Maps,
+		Hub:        a.Hub,
+		Bus:        a.Bus,
+		Login:      a.Login,
+		Leases:     a.Leases,
+		Room:       a.Room,
+		Worlds:     a.Worlds,
+		Runtime:    a.Runtime,
+		LuaJIT:     a.LuaJIT,
+		Players:    a.Players,
+		PlayerOps:  a.PlayerOps,
+		Monitor:    a.Monitor,
+		PlayerLog:  a.PlayerLog,
+		Stats:      a.Stats,
+		Fleet:      a.Fleet,
+		Container:  a.Container,
+		WebLink:    a.WebLink,
+		KV:         a.KV,
+		AI:         a.AI,
+		Audit:      a.Audit,
+		DstConfig:  a.DstConfig,
+		Mods:       a.Mods,
+		ModDL:      a.ModDL,
+		BackupSvc:  a.BackupSvc,
 		SaveHealth: a.SaveHealth,
-		Schedule:  a.Schedule,
-		AutoCheck: a.AutoCheck,
-		FlPatch:   a.FlPatch,
+		Schedule:   a.Schedule,
+		AutoCheck:  a.AutoCheck,
+		FlPatch:    a.FlPatch,
 		Ready: func() (bool, string) {
 			if a.initErr != nil {
 				return false, "configuration invalid: " + a.initErr.Error()

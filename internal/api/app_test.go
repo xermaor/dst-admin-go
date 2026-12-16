@@ -14,12 +14,17 @@ import (
 )
 
 func TestAppWiringAndLifecycle(t *testing.T) {
-	cfg := &config.Config{DataDir: t.TempDir(), Db: "test.db", Port: "0"}
+	cfg := &config.Config{DataDir: retryTempDir(t, "dst-app-wiring-*"), Db: "test.db", Port: "0"}
 	db, err := database.InitDB(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	storageRoot := t.TempDir()
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	storageRoot := retryTempDir(t, "dst-app-wiring-storage-*")
 	configSvc := dstConfig.NewDstConfig(cfg, db)
 	if err := configSvc.SaveDstConfig("", dstConfig.DstConfig{
 		Cluster:                 "Cluster_1",

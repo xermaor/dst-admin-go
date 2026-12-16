@@ -548,3 +548,83 @@ func TestServiceRelayGrantAndOpen(t *testing.T) {
 		t.Fatalf("RelayGrant uncached error = %v, want ErrNotCached", err)
 	}
 }
+
+func TestServiceQueuedCancelReleasesOperationLease(t *testing.T) {
+	env := newLuaJitTestEnv(t)
+	ctx := context.Background()
+	blockers := make([]*model.OperationJob, 0, 2)
+	release := make(chan struct{})
+	started := make(chan struct{}, 2)
+	for range 2 {
+		job, err := env.jobs.Create(ctx, jobs.CreateRequest{Kind: "test.blocker", ClusterName: env.cluster})
+		if err != nil {
+			t.Fatalf("create blocker: %v", err)
+		}
+		blockers = append(blockers, job)
+		id := job.ID
+		if err := env.runner.Submit(id, func(taskCtx context.Context) (any, error) {
+			started <- struct{}{}
+			<-release
+			return "blocked", nil
+		}); err != nil {
+			t.Fatalf("submit blocker: %v", err)
+		}
+	}
+	for range 2 {
+		<-started
+	}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	rawURL := "https://example.com/luajit.zip"
+	expectedSHA := strings.Repeat("a", 64)
+	job, err := env.svc.ImportURL(ctx, rawURL, expectedSHA, "admin", "req-queued-cancel")
+	if err != nil {
+		t.Fatalf("ImportURL: %v", err)
+	}
+	if _, held := env.leases.Held(operationLeaseKey); !held {
+		t.Fatal("queued job should hold operation lease")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got, getErr := env.jobs.Get(ctx, job.ID)
+		if getErr != nil {
+			t.Fatalf("get job: %v", getErr)
+		}
+		if got.Status == jobs.StatusPending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job status = %s, want pending", got.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := env.jobs.MarkCancelling(ctx, job.ID); err != nil {
+		t.Fatalf("mark queued job cancelling: %v", err)
+	}
+	if !env.runner.Cancel(job.ID) {
+		t.Fatal("runner.Cancel returned false for queued job")
+	}
+	cancelled := waitLuaJitJob(t, env.jobs, job.ID)
+	if cancelled.Status != jobs.StatusCancelled {
+		t.Fatalf("cancelled status = %s", cancelled.Status)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if _, held := env.leases.Held(operationLeaseKey); !held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("queued cancellation did not release operation lease")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cancelled.Result != "" {
+		t.Fatalf("cancelled queued task produced result: %q", cancelled.Result)
+	}
+}

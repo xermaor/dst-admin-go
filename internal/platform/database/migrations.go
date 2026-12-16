@@ -25,7 +25,7 @@ type MigrateOptions struct {
 }
 
 // Migrate applies pending migrations in order. Before applying migrations to an
-// existing non-empty database that has no recorded version, it creates and
+// existing non-empty database, including versioned upgrades, it creates and
 // verifies a backup unless SkipBackup is set.
 func Migrate(db *gorm.DB, migrations []Migration, opts MigrateOptions) error {
 	if err := validateMigrations(migrations); err != nil {
@@ -59,7 +59,7 @@ func Migrate(db *gorm.DB, migrations []Migration, opts MigrateOptions) error {
 		return nil
 	}
 
-	if current == 0 && !opts.SkipBackup {
+	if !opts.SkipBackup {
 		nonEmpty, err := hasUserTables(db)
 		if err != nil {
 			return err

@@ -29,7 +29,7 @@ func JobDTO(j *model.OperationJob) map[string]any {
 	if j == nil {
 		return nil
 	}
-	cancelable := j.Status == StatusPending || j.Status == StatusRunning
+	cancelable := Cancelable(j)
 	createdAt := ""
 	if !j.CreatedAt.IsZero() {
 		createdAt = j.CreatedAt.UTC().Format(time.RFC3339)

@@ -19,6 +19,7 @@ import (
 	"dst-admin-go/internal/platform/locks"
 	"dst-admin-go/internal/platform/sse"
 	"dst-admin-go/internal/service/login"
+	"dst-admin-go/internal/worker"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/memstore"
@@ -55,7 +56,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&model.OperationJob{}, &model.KV{}); err != nil {
+	if err := db.AutoMigrate(&model.OperationJob{}, &model.KV{}, &model.IdempotencyRecord{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	sqlDB, err := db.DB()
@@ -66,6 +67,9 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	loginSvc := login.NewLoginService(cfg, db)
 	jobsSvc := jobs.NewService(db, nil)
+	runner := worker.NewRunner(jobsSvc, 2)
+	runner.Start(context.Background())
+	t.Cleanup(runner.Stop)
 	hub := sse.NewHub(16, nil)
 	t.Cleanup(hub.Close)
 	leases := locks.NewLeaseManager()
@@ -77,6 +81,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		Cfg:       cfg,
 		DB:        db,
 		Jobs:      jobsSvc,
+		Runner:    runner,
 		Hub:       hub,
 		Login:     loginSvc,
 		Leases:    leases,
@@ -512,6 +517,7 @@ func TestOpenAPISpecCoversRegisteredV2Routes(t *testing.T) {
 		"/monitor/stream":              "text/event-stream",
 		"/worlds/{uuid}/logs/stream":   "text/event-stream",
 		"/worlds/{uuid}/logs/download": "application/octet-stream",
+		"/worlds/{uuid}/map/image":     "image/png",
 		"/backups/download":            "application/octet-stream",
 		"/luajit/relay/{releaseId}":    "application/zip",
 	} {

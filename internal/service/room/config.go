@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	apperrors "dst-admin-go/internal/platform/errors"
+	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/gameConfig"
 )
 
@@ -18,11 +19,11 @@ var validGameModes = map[string]struct{}{
 	"wilderness": {},
 }
 
-func (s *Service) readRawConfig() ([]byte, bool, error) {
+func (s *Service) readRawConfig(clusterName string) ([]byte, bool, error) {
 	if s.resolver == nil {
 		return nil, false, apperrors.Internal("路径解析服务未初始化", nil)
 	}
-	data, err := os.ReadFile(s.resolver.ClusterIniPath(s.clusterName))
+	data, err := os.ReadFile(s.resolver.ClusterIniPath(clusterName))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
@@ -78,17 +79,18 @@ func (s *Service) GetConfig(ctx context.Context, revealToken bool) (ConfigDTO, s
 	if s.gameCfg == nil || s.resolver == nil {
 		return ConfigDTO{}, "", apperrors.Internal("房间配置服务未初始化", nil)
 	}
-	ini, err := s.gameCfg.GetClusterIni(s.clusterName)
+	clusterName := dstConfig.ClusterFor(ctx, s.cluster)
+	ini, err := s.gameCfg.GetClusterIni(clusterName)
 	if err != nil {
 		return ConfigDTO{}, "", apperrors.Internal("读取 cluster.ini 失败", err)
 	}
-	raw, _, err := s.readRawConfig()
+	raw, _, err := s.readRawConfig(clusterName)
 	if err != nil {
 		return ConfigDTO{}, "", err
 	}
 	etag := hashBytes(raw)
 
-	token, err := s.gameCfg.GetClusterToken(s.clusterName)
+	token, err := s.gameCfg.GetClusterToken(clusterName)
 	if err != nil {
 		return ConfigDTO{}, "", apperrors.Internal("读取 cluster token 失败", err)
 	}
@@ -222,8 +224,9 @@ func (s *Service) UpdateConfig(ctx context.Context, expectedETag string, update 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	clusterName := dstConfig.ClusterFor(ctx, s.cluster)
 
-	raw, existed, err := s.readRawConfig()
+	raw, existed, err := s.readRawConfig(clusterName)
 	if err != nil {
 		return ConfigDTO{}, "", nil, err
 	}
@@ -241,7 +244,7 @@ func (s *Service) UpdateConfig(ctx context.Context, expectedETag string, update 
 		return ConfigDTO{}, "", nil, err
 	}
 
-	currentIni, err := s.gameCfg.GetClusterIni(s.clusterName)
+	currentIni, err := s.gameCfg.GetClusterIni(clusterName)
 	if err != nil {
 		return ConfigDTO{}, "", nil, apperrors.Internal("读取 cluster.ini 失败", err)
 	}
@@ -261,20 +264,20 @@ func (s *Service) UpdateConfig(ctx context.Context, expectedETag string, update 
 	diff := configDiff(currentIni, nextIni, tokenAction)
 
 	if existed {
-		if err := s.backupFile(s.resolver.ClusterIniPath(s.clusterName), "cluster.ini"); err != nil {
+		if err := s.backupFile(s.resolver.ClusterIniPath(clusterName), "cluster.ini"); err != nil {
 			return ConfigDTO{}, "", nil, apperrors.Internal("备份 cluster.ini 失败", err)
 		}
 	}
 
-	if err := s.gameCfg.SaveClusterIni(s.clusterName, &nextIni); err != nil {
+	if err := s.gameCfg.SaveClusterIni(clusterName, &nextIni); err != nil {
 		return ConfigDTO{}, "", nil, apperrors.Internal("保存 cluster.ini 失败", err)
 	}
 	if tokenAction == "cleared" {
-		if err := s.gameCfg.SaveClusterToken(s.clusterName, ""); err != nil {
+		if err := s.gameCfg.SaveClusterToken(clusterName, ""); err != nil {
 			return ConfigDTO{}, "", nil, apperrors.Internal("清除 cluster token 失败", err)
 		}
 	} else if tokenAction == "updated" {
-		if err := s.gameCfg.SaveClusterToken(s.clusterName, tokenValue); err != nil {
+		if err := s.gameCfg.SaveClusterToken(clusterName, tokenValue); err != nil {
 			return ConfigDTO{}, "", nil, apperrors.Internal("保存 cluster token 失败", err)
 		}
 	}
@@ -283,7 +286,7 @@ func (s *Service) UpdateConfig(ctx context.Context, expectedETag string, update 
 		"diff":  diff,
 		"token": tokenAction,
 	})
-	s.recordAudit(ctx, actor, "room.config.update", "cluster.ini", string(auditDetail), requestID)
+	s.recordAudit(ctx, clusterName, actor, "room.config.update", "cluster.ini", string(auditDetail), requestID)
 
 	dto, etag, err := s.GetConfig(ctx, false)
 	if err != nil {

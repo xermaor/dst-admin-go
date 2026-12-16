@@ -38,6 +38,7 @@ func (h *V2WorldHandler) RegisterProtected(p *gin.RouterGroup) {
 	p.DELETE("/worlds/:uuid", h.Delete)
 	p.GET("/worlds/:uuid/save-summary", h.SaveSummary)
 	p.GET("/preinstall", h.Preinstall)
+	p.POST("/preinstall", h.ApplyPreinstall)
 }
 
 func worldActor(c *gin.Context) string {
@@ -227,6 +228,33 @@ func (h *V2WorldHandler) Preinstall(c *gin.Context) {
 		items = []world.TemplateDTO{}
 	}
 	response.OK(c, gin.H{"items": items})
+}
+
+func (h *V2WorldHandler) ApplyPreinstall(c *gin.Context) {
+	if !requireWorldIdempotencyKey(c) {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil && !stderrors.Is(err, io.EOF) {
+		response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "请求体格式错误"))
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = strings.TrimSpace(c.Query("name"))
+	}
+	if name == "" {
+		response.Fail(c, apperrors.Unprocessable(apperrors.ERR_INVALID_PARAMS, "缺少模板名称"))
+		return
+	}
+	job, err := h.svc.ApplyPreinstall(c.Request.Context(), name, worldActor(c), worldRequestID(c))
+	if err != nil {
+		worldFail(c, err)
+		return
+	}
+	response.Accepted(c, gin.H{"jobId": job.ID, "job": jobs.JobDTO(job)})
 }
 
 func (h *V2WorldHandler) SaveSummary(c *gin.Context) {

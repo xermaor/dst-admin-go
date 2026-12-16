@@ -42,19 +42,20 @@ type CollectEvent = collect.Event
 // Service owns the monitor event hub, samplers, alert evaluation and snapshot
 // assembly for one cluster.
 type Service struct {
-	cfg         *config.Config
-	dstCfg      dstConfig.Config
-	clusterName string
-	hub         *sse.Hub
-	ownsHub     bool
-	bus         *events.Bus
-	levelSvc    *level.LevelService
-	gameProc    game.Process
-	playerState *playerstate.Service
-	jobsSvc     *jobs.Service
-	worldSvc    *world.DomainService
-	luajitSvc   *luajit.Service
-	audits      *audit.Service
+	cfg           *config.Config
+	dstCfg        dstConfig.Config
+	clusterName   string
+	manualCluster bool
+	hub           *sse.Hub
+	ownsHub       bool
+	bus           *events.Bus
+	levelSvc      *level.LevelService
+	gameProc      game.Process
+	playerState   *playerstate.Service
+	jobsSvc       *jobs.Service
+	worldSvc      *world.DomainService
+	luajitSvc     *luajit.Service
+	audits        *audit.Service
 
 	mu                  sync.RWMutex
 	worlds              map[string]WorldState
@@ -160,18 +161,29 @@ func (s *Service) Hub() *sse.Hub {
 	return s.hub
 }
 
-// Scope returns the SSE scope (cluster name) used by this service.
+// Scope returns the SSE scope (cluster name) used by this service. When no
+// explicit override is set it follows the persisted DST configuration so
+// runtime cluster changes take effect immediately.
 func (s *Service) Scope() string {
 	if s == nil {
 		return defaultClusterName
 	}
 	s.mu.RLock()
 	name := s.clusterName
+	manual := s.manualCluster
 	s.mu.RUnlock()
+	if !manual && s.dstCfg != nil {
+		if cfg, err := s.dstCfg.GetDstConfig(""); err == nil {
+			if resolved := strings.TrimSpace(cfg.Cluster); resolved != "" && resolved != strings.TrimSpace(name) {
+				s.SwitchCluster(resolved)
+				name = resolved
+			}
+		}
+	}
 	if strings.TrimSpace(name) == "" {
 		return defaultClusterName
 	}
-	return name
+	return strings.TrimSpace(name)
 }
 
 // ClusterName returns the cluster monitored by this service.
@@ -186,9 +198,59 @@ func (s *Service) SetClusterName(name string) {
 	if name == "" {
 		return
 	}
+	s.switchCluster(name, true)
+}
+
+// SwitchCluster adopts the persisted configured cluster, resets cached
+// cluster-bound state and disconnects stale SSE scopes.
+func (s *Service) SwitchCluster(name string) {
+	if s == nil {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s.switchCluster(name, false)
+}
+
+func (s *Service) resetClusterStateLocked() {
+	s.worlds = make(map[string]WorldState)
+	s.worldHistory = make(map[string][]WorldHistoryPoint)
+	s.players = make(map[string]PlayersSnapshot)
+	s.recentEvents = nil
+	s.alerts = nil
+	s.cooldowns = make(map[string]time.Time)
+	s.runningSince = make(map[string]time.Time)
+	s.expectedRunning = make(map[string]bool)
+	s.stoppedAt = make(map[string]time.Time)
+	s.playerPrev = make(map[string]map[string]struct{})
+	s.playerMissing = make(map[string]map[string]int)
+}
+
+func (s *Service) switchCluster(name string, manual bool) {
 	s.mu.Lock()
+	old := strings.TrimSpace(s.clusterName)
+	if old == "" {
+		old = defaultClusterName
+	}
+	s.manualCluster = manual
+	if old == name {
+		s.clusterName = name
+		s.mu.Unlock()
+		return
+	}
 	s.clusterName = name
+	s.resetClusterStateLocked()
+	hub := s.hub
 	s.mu.Unlock()
+
+	if hub != nil {
+		// Existing streams are scoped to the old cluster; closing them makes
+		// clients reconnect and receive a fresh snapshot of the new cluster.
+		hub.CloseScope(old)
+		hub.CloseScope(name)
+	}
 }
 
 // SetAlertCooldown overrides the default alert dedupe window.
@@ -385,8 +447,13 @@ func (s *Service) handleBusEvent(ev events.Event) {
 		if ev.Payload == nil {
 			return
 		}
-		s.publish("job", ev.Payload)
 		m, ok := ev.Payload.(map[string]any)
+		if ok {
+			if jobCluster := strings.TrimSpace(mapString(m, "clusterName")); jobCluster != "" && jobCluster != s.Scope() {
+				return
+			}
+		}
+		s.publish("job", ev.Payload)
 		if !ok {
 			return
 		}
@@ -424,6 +491,7 @@ func (s *Service) PublishCollectEvent(ev CollectEvent) {
 	if s == nil {
 		return
 	}
+	_ = s.Scope()
 	dto := EventDTO{
 		Type:      ev.Type,
 		Time:      ev.Time,
@@ -466,6 +534,7 @@ func (s *Service) PublishAlert(a Alert) {
 	if s == nil {
 		return
 	}
+	_ = s.Scope()
 	s.mu.RLock()
 	cooldown := s.alertCooldown
 	s.mu.RUnlock()
@@ -589,7 +658,13 @@ func (s *Service) Snapshot(ctx context.Context) Snapshot {
 		copy(copied, points)
 		history[uuid] = copied
 	}
-	cluster := s.clusterName
+	cluster := strings.TrimSpace(scope)
+	if cluster == "" {
+		cluster = strings.TrimSpace(s.clusterName)
+	}
+	if cluster == "" {
+		cluster = defaultClusterName
+	}
 	s.mu.Unlock()
 
 	jobList := []map[string]any{}

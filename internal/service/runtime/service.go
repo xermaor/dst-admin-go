@@ -123,7 +123,7 @@ func (s *Service) clusterName() string {
 
 // Status returns world process metrics together with runtime targets.
 func (s *Service) Status(ctx context.Context) (RuntimeStatusDTO, error) {
-	cluster := s.clusterName()
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
 	targets, err := s.Targets(ctx)
 	if err != nil {
 		return RuntimeStatusDTO{}, err
@@ -169,7 +169,7 @@ func (s *Service) Status(ctx context.Context) (RuntimeStatusDTO, error) {
 
 // Targets lists runtime targets and their DST installations.
 func (s *Service) Targets(ctx context.Context) ([]RuntimeTarget, error) {
-	cluster := s.clusterName()
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
 	installPath := ""
 	if s.dstCfg != nil {
 		cfg, err := s.dstCfg.GetDstConfig(cluster)
@@ -306,7 +306,7 @@ func (s *Service) GameUpdate(ctx context.Context, actor, requestID string) (*mod
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cluster := s.clusterName()
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
 	job, err := jobsSvc.Create(ctx, jobs.CreateRequest{
 		Kind:           "game.update",
 		ClusterName:    cluster,
@@ -382,7 +382,7 @@ func (s *Service) resolveWorld(ctx context.Context, uuid string) (string, levelC
 	if s.levelSvc == nil {
 		return "", levelConfig.LevelInfo{}, apperrors.Internal("世界服务未初始化", nil)
 	}
-	cluster := s.clusterName()
+	cluster := dstConfig.ClusterFor(ctx, s.clusterName)
 	for _, lv := range s.levelSvc.GetLevelList(cluster) {
 		if lv.Uuid == uuid {
 			if !validate.SafeName(lv.Uuid) {
