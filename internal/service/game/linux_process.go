@@ -61,6 +61,17 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 		return err
 	}
 	bin := dstConfig.BaseBin(cluster.Bin)
+	runtimeMode := ""
+	if p.levelConfigUtils != nil {
+		if lc, err := p.levelConfigUtils.GetLevelConfig(clusterName); err == nil {
+			for _, item := range lc.LevelList {
+				if item.File == levelName {
+					runtimeMode = item.RuntimeMode
+					break
+				}
+			}
+		}
+	}
 	dstInstallDir := cluster.Force_install_dir
 	if cluster.Beta == 1 {
 		dstInstallDir = dstInstallDir + "-beta"
@@ -79,7 +90,9 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	switch bin {
 	case 64:
 	case 100:
-		executable += "_luajit"
+		if runtimeMode == "" {
+			executable += "_luajit"
+		}
 	case 86:
 		prefix = append(prefix, "box86")
 	case 2664:
@@ -94,6 +107,16 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	}
 	args = append(args, prefix...)
 	args = append(args, executable, "-console", "-cluster", clusterName, "-shard", levelName)
+	if binDir == "bin64" && runtimeMode != "" {
+		switch runtimeMode {
+		case "game":
+			args = append(args, "-lua_vm_type=game")
+		case "luajit":
+			args = append(args, "-lua_vm_type=jit")
+		case "arena-gc":
+			args = append(args, "-lua_vm_type=jit_gen")
+		}
+	}
 
 	if ugcDirectory != "" {
 		args = append(args, "-ugc_directory", ugcDirectory)

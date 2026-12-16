@@ -23,6 +23,12 @@ jobs:
     name: Build web UI
     runs-on: ubuntu-latest
     steps:
+      # Provenance (R1): the web UI is checked out from FRONTEND_REPO at
+      # FRONTEND_REF. Pin FRONTEND_REF to an accepted commit SHA for releases and
+      # build it with the committed web/pnpm-lock.yaml as the single dependency
+      # source of truth; local build results are not release evidence unless
+      # both revisions match. Record the backend SHA, frontend SHA, Node/pnpm
+      # versions and lockfile digest in the "Record provenance" step.
       - name: Checkout web UI
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,20 +36,76 @@ jobs:
           ref: ${{ env.FRONTEND_REF }}
           path: web
 
+      # Vite 8 requires Node >= 22.12; pin pnpm via Corepack.
       - name: Setup Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+          node-version: "22"
+
+      - name: Enable Corepack pnpm
+        working-directory: web
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.34.10 --activate
+          pnpm --version
+
+      # setup-node's pnpm cache probe needs pnpm on PATH, so enable the cache
+      # after Corepack has activated pnpm.
+      - name: Setup Node pnpm cache
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: web
-        run: npm ci
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check
+        working-directory: web
+        run: pnpm exec tsc -b
+
+      - name: Lint
+        working-directory: web
+        run: pnpm run lint
+
+      - name: Test
+        working-directory: web
+        run: pnpm run test
 
       - name: Build
         working-directory: web
-        run: npm run build
+        run: pnpm run build
+
+      - name: Verify dist output
+        working-directory: web
+        run: |
+          test -f dist/index.html
+          refs=$(grep -oE '(src|href)="/[^"]+"' dist/index.html | sed -E 's/^[^"]*"//; s/"$//')
+          if [ -z "$refs" ]; then
+            echo "dist/index.html has no referenced assets" >&2
+            exit 1
+          fi
+          for ref in $refs; do
+            path="dist/${ref#/}"
+            path="${path%%\?*}"
+            path="${path%%#*}"
+            test -f "$path" || { echo "Missing referenced asset: $ref" >&2; exit 1; }
+          done
+
+      - name: Record provenance
+        working-directory: web
+        run: |
+          {
+            echo "backend_sha=${GITHUB_SHA}"
+            echo "frontend_repo=${FRONTEND_REPO}"
+            echo "frontend_ref=${FRONTEND_REF}"
+            echo "frontend_sha=$(git rev-parse HEAD)"
+            echo "node=$(node --version)"
+            echo "pnpm=$(pnpm --version)"
+            echo "lockfile_sha256=$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload dist
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

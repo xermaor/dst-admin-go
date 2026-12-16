@@ -2,13 +2,14 @@ package api
 
 import (
 	"dst-admin-go/internal/config"
+	"dst-admin-go/internal/platform/version"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
-const panelVersion = "1.6.4-fl"
+const panelVersion = version.PanelVersion
 const versionPath = "/api/version"
 
 // File-serving errors can clear Cache-Control before writing their status.

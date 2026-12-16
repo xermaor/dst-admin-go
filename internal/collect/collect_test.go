@@ -11,12 +11,15 @@ import (
 )
 
 func TestCollectorLifecycle(t *testing.T) {
-	cfg := &config.Config{DataDir: t.TempDir(), Db: "test.db"}
+	cfg := &config.Config{DataDir: tempDir(t), Db: "test.db"}
 	db, err := database.InitDB(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := t.TempDir()
+	if sqlDB, err := db.DB(); err == nil {
+		defer sqlDB.Close()
+	}
+	base := tempDir(t)
 	if err := os.MkdirAll(filepath.Join(base, "Master"), 0755); err != nil {
 		t.Fatal(err)
 	}

@@ -3,18 +3,25 @@ package database
 import (
 	"dst-admin-go/internal/config"
 	"dst-admin-go/internal/model"
+	platformdatabase "dst-admin-go/internal/platform/database"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"fmt"
 	"log"
+	"path/filepath"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
+// schemaVersion is the latest versioned migration applied by InitDB.
+const schemaVersion = 3
+
 // InitDB opens the SQLite database, applies WAL/busy-timeout pragmas and runs
-// schema migrations. No package-level database is retained; callers inject the
-// returned *gorm.DB.
+// versioned schema migrations with a consistent pre-migration backup for
+// existing databases. No package-level database is retained; callers inject
+// the returned *gorm.DB.
 func InitDB(cfg *config.Config) (*gorm.DB, error) {
 	dbPath := cfg.GetDbPath()
 	if err := fileUtils.CreateFileIfNotExists(dbPath); err != nil {
@@ -44,6 +51,22 @@ func InitDB(cfg *config.Config) (*gorm.DB, error) {
 	sqlDB.SetMaxIdleConns(10)
 	sqlDB.SetConnMaxLifetime(0)
 
+	migrations := []platformdatabase.Migration{
+		{Version: 1, Name: "baseline_schema", Up: baselineSchema},
+		{Version: 2, Name: "audit_logs", Up: auditLogsSchema},
+		{Version: 3, Name: "player_operations", Up: playerOperationsSchema},
+	}
+	if err := platformdatabase.Migrate(db, migrations, platformdatabase.MigrateOptions{
+		BackupDir: filepath.Dir(dbPath),
+		Now:       time.Now,
+	}); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	return db, nil
+}
+
+func baselineSchema(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&model.Spawn{},
 		&model.PlayerLog{},
@@ -63,7 +86,7 @@ func InitDB(cfg *config.Config) (*gorm.DB, error) {
 		&model.ConsoleRecord{},
 		&model.FleetAgent{},
 	); err != nil {
-		return nil, fmt.Errorf("auto migrate: %w", err)
+		return fmt.Errorf("auto migrate: %w", err)
 	}
 	indexStatements := []string{
 		"CREATE INDEX IF NOT EXISTS idx_player_logs_cluster_created ON player_logs(cluster_name, created_at)",
@@ -82,5 +105,36 @@ func InitDB(cfg *config.Config) (*gorm.DB, error) {
 			log.Printf("创建索引失败 (%s): %v", stmt, err)
 		}
 	}
-	return db, nil
+	return nil
+}
+
+func playerOperationsSchema(db *gorm.DB) error {
+	if err := db.AutoMigrate(&model.PlayerOperation{}); err != nil {
+		return fmt.Errorf("auto migrate player_operations: %w", err)
+	}
+	for _, stmt := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_player_ops_cluster_ku_created ON player_operations(cluster_name, ku_id, created_at)",
+		"CREATE INDEX IF NOT EXISTS idx_player_ops_action_created ON player_operations(action, created_at)",
+		"CREATE INDEX IF NOT EXISTS idx_player_ops_operator_created ON player_operations(operator, created_at)",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("create player_operations index: %w", err)
+		}
+	}
+	return nil
+}
+
+func auditLogsSchema(db *gorm.DB) error {
+	if err := db.AutoMigrate(&model.AuditLog{}); err != nil {
+		return fmt.Errorf("auto migrate audit_logs: %w", err)
+	}
+	for _, stmt := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_audit_logs_cluster_created ON audit_logs(cluster_name, created_at)",
+		"CREATE INDEX IF NOT EXISTS idx_audit_logs_action_created ON audit_logs(action, created_at)",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("create audit index: %w", err)
+		}
+	}
+	return nil
 }

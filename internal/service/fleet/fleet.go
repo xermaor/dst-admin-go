@@ -169,6 +169,7 @@ func (s *Service) call(ctx context.Context, agent *model.FleetAgent, method, pat
 		return nil, err
 	}
 	req.Header.Set("X-Agent-Token", agent.Token)
+	req.Header.Set("X-Agent-Protocol", "2.0")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

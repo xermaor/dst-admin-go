@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"dst-admin-go/internal/aicontrol"
 	"dst-admin-go/internal/api/handler"
+	apppkg "dst-admin-go/internal/app"
 	"dst-admin-go/internal/collect"
 	"dst-admin-go/internal/config"
+	luajitcore "dst-admin-go/internal/luajit"
 	"dst-admin-go/internal/middleware"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/autoCheck"
@@ -22,14 +24,18 @@ import (
 	"dst-admin-go/internal/service/kv"
 	"dst-admin-go/internal/service/level"
 	"dst-admin-go/internal/service/levelConfig"
-	"dst-admin-go/internal/service/login"
 	"dst-admin-go/internal/service/luajit"
 	"dst-admin-go/internal/service/mod"
 	"dst-admin-go/internal/service/moddownload"
+	"dst-admin-go/internal/service/monitor"
 	"dst-admin-go/internal/service/operation"
 	"dst-admin-go/internal/service/player"
 	"dst-admin-go/internal/service/playerinventory"
 	"dst-admin-go/internal/service/playerlog"
+	"dst-admin-go/internal/service/playerops"
+	"dst-admin-go/internal/service/playerstate"
+	"dst-admin-go/internal/service/room"
+	"dst-admin-go/internal/service/runtime"
 	"dst-admin-go/internal/service/savehealth"
 	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/statistics"
@@ -53,8 +59,7 @@ import (
 // App owns the HTTP engine and background services. Background services are
 // started via Start(ctx) and stopped gracefully via Stop().
 type App struct {
-	Cfg    *config.Config
-	DB     *gorm.DB
+	*apppkg.App
 	Engine *gin.Engine
 
 	Collector *collect.Collect
@@ -66,7 +71,8 @@ type App struct {
 }
 
 func NewApp(cfg *config.Config, db *gorm.DB) *App {
-	app := &App{Cfg: cfg, DB: db}
+	core := apppkg.New(cfg, db)
+	app := &App{App: core}
 
 	engine := buildEngine(cfg, db)
 	app.Engine = engine
@@ -79,7 +85,7 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 	if err != nil {
 		log.Println("初始化路径解析服务失败:", err)
 	}
-	loginService := login.NewLoginService(cfg, db)
+	loginService := app.Login
 	levelConfigUtils := levelConfig.NewLevelConfigUtils(resolverService)
 	patchService := flpatch.NewService(dstConfigService)
 	gameProcess := game.NewGame(dstConfigService, levelConfigUtils, patchService, modDownloadService)
@@ -196,6 +202,53 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 	handler.NewWebLinkHandler(webLinkService).RegisterRoute(router)
 	handler.NewOpenAPIHandler(engine).RegisterRoute(router)
 
+	// New v2 domain services built on the legacy primitives during migration.
+	core.Room = room.NewService(cfg, dstConfigService, gameConfigService, resolverService, gameProcess, levelService, saveHealthService, core.Audit, core.Jobs, core.Runner)
+	core.Worlds = world.NewDomainService(cfg, dstConfigService, levelService, gameProcess, resolverService, core.Audit, core.Jobs, core.Runner)
+	core.Runtime = runtime.NewService(cfg, dstConfigService, gameProcess, levelService, resolverService, worldService, core.Audit, nil)
+	core.Runtime.SetGameUpdate(updateService, core.Jobs, core.Runner)
+	core.Players = playerstate.NewService(cfg, db, dstConfigService, levelService, gameProcess, resolverService, gameConfigService, inventoryService)
+	core.PlayerOps = playerops.NewService(cfg, db, dstConfigService, core.Players, core.Runtime, core.Room, core.Jobs, core.Runner, core.Audit)
+	ljStore, ljErr := luajitcore.NewStore(cfg.GetLuaJitReleaseDir())
+	if ljErr != nil {
+		log.Println("初始化 LuaJIT 缓存失败:", ljErr)
+	} else {
+		core.LuaJIT = luajitcore.NewService(cfg, dstConfigService, levelService, ljStore, core.Jobs, core.Runner, core.Audit, core.Leases)
+	}
+	core.Monitor = monitor.NewService(cfg, dstConfigService, levelService, gameProcess, core.Players, core.Jobs, core.Bus, core.Hub, core.Worlds, core.LuaJIT, core.Audit)
+	if collector != nil {
+		collector.SetMonitor(core.Monitor)
+		collector.SetWorldProvider(func() []collect.WorldLogTarget {
+			levels := levelService.GetLevelList(clusterName)
+			targets := make([]collect.WorldLogTarget, 0, len(levels))
+			for _, lvl := range levels {
+				targets = append(targets, collect.WorldLogTarget{
+					WorldUUID: lvl.Uuid,
+					Name:      lvl.LevelName,
+					DirPath:   resolverService.LevelPath(clusterName, lvl.Uuid),
+					IsMaster:  lvl.IsMaster,
+				})
+			}
+			return targets
+		})
+	}
+	core.PlayerLog = playerLogService
+	core.Stats = statisticsService
+	core.Fleet = fleetService
+	core.Container = containerRuntime
+	core.WebLink = webLinkService
+	core.KV = kvService
+	core.AI = aiService
+	core.DstConfig = dstConfigService
+	core.Mods = modService
+	core.ModDL = modDownloadService
+	core.BackupSvc = backupService
+	core.SaveHealth = saveHealthService
+	core.Schedule = scheduleService
+	core.AutoCheck = autoCheckService
+	core.FlPatch = patchService
+	core.Register(engine)
+
 	app.Collector = collector
 	app.Schedule = scheduleService
 	app.Backup = backupService
@@ -207,6 +260,7 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 
 // Start launches background services under the given parent context.
 func (a *App) Start(ctx context.Context) {
+	a.App.Start(ctx)
 	if a.Collector != nil {
 		a.Collector.Start(ctx)
 	}
@@ -237,6 +291,7 @@ func (a *App) Stop() {
 	if a.Backup != nil {
 		a.Backup.StopSnapshotSchedule()
 	}
+	a.App.Stop()
 }
 
 func buildEngine(cfg *config.Config, db *gorm.DB) *gin.Engine {

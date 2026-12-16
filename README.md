@@ -95,6 +95,30 @@ set GOOS=linux
 go build -o dst-admin-go cmd/server/main.go
 ```
 
+## 前端开发与构建
+
+新版前端位于 `dst-manage-web/`，需要 Node 22（≥22.12）与 pnpm 10.34.10（通过 Corepack 启用）：
+
+```bash
+cd dst-manage-web
+corepack enable
+corepack prepare pnpm@10.34.10 --activate
+pnpm install --frozen-lockfile
+pnpm exec tsc -b
+pnpm run lint
+pnpm run test
+pnpm run build
+```
+
+构建产物在 `dst-manage-web/dist/`，需要同步到仓库根目录的 `./dist` 供 Go 静态资源服务使用：
+
+```bash
+cd ..
+rm -rf dist && cp -r dst-manage-web/dist dist
+```
+
+API 文档可通过 `/api/v2/openapi.json` 查看（需登录）。常用环境变量：`DST_ADMIN_PORT`、`DST_ADMIN_DATA_DIR`、`DST_ADMIN_LUAJIT_RELEASE_DIR`、`DST_ADMIN_GITHUB_ACCESS`；`config.yml` 中的 `luajitReleaseDir`、`githubAccess` 等可选配置同样可被对应环境变量覆盖。
+
 ## QQ 群
 ![QQ 群](docs/image/饥荒开服面板交流issue群聊二维码.png)
 

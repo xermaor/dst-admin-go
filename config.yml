@@ -1,3 +1,6 @@
+# 说明：以下配置项均可通过环境变量 DST_ADMIN_* 覆盖，例如
+# DST_ADMIN_PORT、DST_ADMIN_DATA_DIR、DST_ADMIN_LUAJIT_RELEASE_DIR、
+# DST_ADMIN_GITHUB_ACCESS 等；环境变量优先于 config.yml。
 #绑定地址
 bindAddress: ""
 #启动端口
@@ -9,6 +12,10 @@ dataDir: "./data"
 database: dst-db
 #可选：远端模组目录 HTTPS JSON 地址（与内置目录合并）
 #modCatalogUrl: "https://example.com/mod-catalog.json"
+#可选：LuaJIT 安装包缓存目录，默认 <dataDir>/luajit-releases
+#luajitReleaseDir: "./data/luajit-releases"
+#可选：GitHub 访问方式：auto | direct | proxy，默认 auto
+#githubAccess: auto
 #自动检测 单位都是 分钟
 autoCheck:
   # 森林状态检测间隔时间

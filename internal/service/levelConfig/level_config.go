@@ -11,10 +11,12 @@ import (
 )
 
 type Item struct {
-	Name       string `json:"name"`
-	File       string `json:"file"`
-	RunVersion int64  `json:"runVersion"`
-	Version    int64  `json:"Version"`
+	Name            string `json:"name"`
+	File            string `json:"file"`
+	RunVersion      int64  `json:"runVersion"`
+	Version         int64  `json:"Version"`
+	RuntimeMode     string `json:"runtimeMode,omitempty"`
+	LastRuntimeMode string `json:"lastRuntimeMode,omitempty"`
 }
 
 type LevelConfig struct {
@@ -27,6 +29,8 @@ type LevelInfo struct {
 	LevelName         string    `json:"levelName"`
 	Uuid              string    `json:"uuid"`
 	RunVersion        int64     `json:"runVersion"`
+	RuntimeMode       string    `json:"runtimeMode,omitempty"`
+	LastRuntimeMode   string    `json:"lastRuntimeMode,omitempty"`
 	Leveldataoverride string    `json:"leveldataoverride"`
 	Modoverrides      string    `json:"modoverrides"`
 	ServerIni         ServerIni `json:"server_ini"`

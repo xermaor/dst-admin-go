@@ -26,7 +26,20 @@ import (
 	"gorm.io/gorm"
 )
 
-const AgentVersion = "1.0.0"
+const AgentVersion = "2.0.0"
+
+// AgentProtocolVersion identifies the agent protocol revision. Capabilities
+// are advertised so controllers can refuse unsupported remote operations
+// instead of silently falling back to another node.
+const AgentProtocolVersion = "2.0"
+
+// AgentCapabilities lists the capabilities implemented by this agent build.
+var AgentCapabilities = []string{
+	"runtime.game",
+	"console",
+	"backups",
+	"save-health",
+}
 
 type Server struct {
 	cfg     *config.Config
@@ -52,8 +65,10 @@ type LevelStatus struct {
 }
 
 type ClusterStatus struct {
-	Version     string        `json:"version"`
-	ClusterName string        `json:"clusterName"`
+	Version         string        `json:"version"`
+	ProtocolVersion string        `json:"protocolVersion"`
+	Capabilities    []string      `json:"capabilities"`
+	ClusterName     string        `json:"clusterName"`
 	Levels      []LevelStatus `json:"levels"`
 	Time        time.Time     `json:"time"`
 }
@@ -117,11 +132,19 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 	}
 
 	engine.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "version": AgentVersion, "time": time.Now()})
+		c.Header("X-Agent-Protocol", AgentProtocolVersion)
+		c.JSON(http.StatusOK, gin.H{
+			"status":          "ok",
+			"version":         AgentVersion,
+			"protocolVersion": AgentProtocolVersion,
+			"capabilities":    AgentCapabilities,
+			"time":            time.Now(),
+		})
 	})
 	api := engine.Group("/api/agent")
 	api.Use(agentAuth(cfg.AgentToken))
 	api.GET("/status", s.status)
+	api.GET("/capabilities", s.capabilities)
 	api.GET("/save/health", s.saveHealth)
 	api.POST("/game/:action", s.gameAction)
 	api.POST("/console", s.console)
@@ -138,12 +161,22 @@ func (s *Server) clusterName() string {
 	return s.cluster
 }
 
+func (s *Server) capabilities(c *gin.Context) {
+	response.OkWithData(gin.H{
+		"version":         AgentVersion,
+		"protocolVersion": AgentProtocolVersion,
+		"capabilities":    AgentCapabilities,
+	}, c)
+}
+
 func (s *Server) status(c *gin.Context) {
 	clusterName := s.clusterName()
 	levels := s.level.GetLevelList(clusterName)
 	result := ClusterStatus{
-		Version:     AgentVersion,
-		ClusterName: clusterName,
+		Version:         AgentVersion,
+		ProtocolVersion: AgentProtocolVersion,
+		Capabilities:    AgentCapabilities,
+		ClusterName:     clusterName,
 		Levels:      make([]LevelStatus, 0, len(levels)),
 		Time:        time.Now(),
 	}

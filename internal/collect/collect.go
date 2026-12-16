@@ -1,16 +1,24 @@
 package collect
 
 import (
+	"bufio"
 	"context"
 	"dst-admin-go/internal/model"
+	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/hpcloud/tail"
 	"gorm.io/gorm"
+)
+
+const (
+	defaultPollInterval    = 200 * time.Millisecond
+	defaultRefreshInterval = 500 * time.Millisecond
 )
 
 var (
@@ -18,7 +26,32 @@ var (
 	sayRe          = regexp.MustCompile(`\[(.*?)\]: (\[.*?\]) \((.*?)\) (.*?): (.*)`)
 	announcementRe = regexp.MustCompile(`^\[([^\]]+)\]:\s*(\[[^\]]+\])\s*(.+)$`)
 	declareRe      = regexp.MustCompile(`\[(.*?)\]: (\[Announcement\]) (.*)`)
+	logTimeRe      = regexp.MustCompile(`^\[([^\]]+)\]`)
 )
+
+// WorldLogTarget identifies one world's log directory to watch.
+type WorldLogTarget struct {
+	WorldUUID string
+	Name      string
+	DirPath   string
+	IsMaster  bool
+}
+
+// Event is a structured monitor event emitted by the log collector.
+type Event struct {
+	Type      string
+	Time      string
+	WorldUUID string
+	Name      string
+	KuID      string
+	Role      string
+	Detail    string
+}
+
+// MonitorPublisher receives structured collector events.
+type MonitorPublisher interface {
+	PublishCollectEvent(Event)
+}
 
 // Collect tails DST server/chat logs for one cluster and persists player events.
 // It is safe to Start/Stop/ReCollect concurrently and has no global state.
@@ -31,6 +64,35 @@ type Collect struct {
 	running     bool
 	baseLogPath string
 	clusterName string
+
+	worldProvider   func() []WorldLogTarget
+	eventPublisher  func(Event)
+	pollInterval    time.Duration
+	refreshInterval time.Duration
+}
+
+type watchKind int
+
+const (
+	watchServe watchKind = iota
+	watchChat
+)
+
+type watchSpec struct {
+	key         string
+	kind        watchKind
+	worldUUID   string
+	worldName   string
+	clusterName string
+	dirPath     string
+	filePath    string
+	isMaster    bool
+}
+
+type serveLogState struct {
+	which        int
+	isNewConnect bool
+	incoming     []string
 }
 
 func NewCollect(db *gorm.DB, baseLogPath, clusterName string) *Collect {
@@ -41,18 +103,194 @@ func NewCollect(db *gorm.DB, baseLogPath, clusterName string) *Collect {
 	}
 }
 
-func (c *Collect) logTargets() (serveLogs, chatLogs []string) {
+// SetWorldProvider configures dynamic discovery of worlds to watch. The
+// provider is called periodically while tailing and may return a new list as
+// worlds are added or removed.
+func (c *Collect) SetWorldProvider(fn func() []WorldLogTarget) {
 	c.mu.Lock()
-	baseLogPath := c.baseLogPath
+	c.worldProvider = fn
 	c.mu.Unlock()
-	return []string{filepath.Join(baseLogPath, "Master", "server_log.txt")},
-		[]string{filepath.Join(baseLogPath, "Master", "server_chat_log.txt")}
+}
+
+// SetWorlds configures a fixed list of worlds to watch.
+func (c *Collect) SetWorlds(worlds []WorldLogTarget) {
+	targets := append([]WorldLogTarget(nil), worlds...)
+	c.SetWorldProvider(func() []WorldLogTarget {
+		return append([]WorldLogTarget(nil), targets...)
+	})
+}
+
+// SetEventPublisher configures the callback for structured parsed events.
+func (c *Collect) SetEventPublisher(fn func(Event)) {
+	c.mu.Lock()
+	c.eventPublisher = fn
+	c.mu.Unlock()
+}
+
+// SetMonitor attaches a MonitorPublisher such as monitor.Service.
+func (c *Collect) SetMonitor(p MonitorPublisher) {
+	if p == nil {
+		c.SetEventPublisher(nil)
+		return
+	}
+	c.SetEventPublisher(p.PublishCollectEvent)
+}
+
+func (c *Collect) publish(ev Event) {
+	c.mu.Lock()
+	fn := c.eventPublisher
+	c.mu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
 }
 
 func (c *Collect) currentCluster() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.clusterName
+}
+
+func (c *Collect) currentBase() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.baseLogPath
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func discoverWorldTargets(base string) []WorldLogTarget {
+	if strings.TrimSpace(base) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return nil
+	}
+	var out []WorldLogTarget
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		dir := filepath.Join(base, entry.Name())
+		if !fileExists(filepath.Join(dir, "server_log.txt")) && !fileExists(filepath.Join(dir, "server_chat_log.txt")) {
+			continue
+		}
+		out = append(out, WorldLogTarget{
+			WorldUUID: entry.Name(),
+			Name:      entry.Name(),
+			DirPath:   dir,
+			IsMaster:  entry.Name() == "Master",
+		})
+	}
+	return out
+}
+
+func (c *Collect) worldTargets() []WorldLogTarget {
+	c.mu.Lock()
+	provider := c.worldProvider
+	base := c.baseLogPath
+	c.mu.Unlock()
+
+	var raw []WorldLogTarget
+	if provider != nil {
+		raw = provider()
+	}
+	out := make([]WorldLogTarget, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, t := range raw {
+		dir := strings.TrimSpace(t.DirPath)
+		uuid := strings.TrimSpace(t.WorldUUID)
+		name := strings.TrimSpace(t.Name)
+		if dir == "" {
+			if base == "" {
+				continue
+			}
+			folder := uuid
+			if folder == "" {
+				folder = name
+			}
+			if folder == "" {
+				continue
+			}
+			dir = filepath.Join(base, folder)
+		}
+		if uuid == "" {
+			uuid = name
+		}
+		if uuid == "" {
+			uuid = filepath.Base(filepath.Clean(dir))
+		}
+		if name == "" {
+			name = uuid
+		}
+		if seen[uuid] {
+			continue
+		}
+		seen[uuid] = true
+		out = append(out, WorldLogTarget{
+			WorldUUID: uuid,
+			Name:      name,
+			DirPath:   dir,
+			IsMaster:  t.IsMaster || uuid == "Master",
+		})
+	}
+	if len(out) == 0 {
+		out = discoverWorldTargets(base)
+	}
+	if len(out) == 0 {
+		out = []WorldLogTarget{{
+			WorldUUID: "Master",
+			Name:      "Master",
+			DirPath:   filepath.Join(base, "Master"),
+			IsMaster:  true,
+		}}
+	}
+	return out
+}
+
+func (c *Collect) watchSpecs() []watchSpec {
+	cluster := c.currentCluster()
+	targets := c.worldTargets()
+	specs := make([]watchSpec, 0, len(targets)*2)
+	for _, t := range targets {
+		servePath := filepath.Join(t.DirPath, "server_log.txt")
+		chatPath := filepath.Join(t.DirPath, "server_chat_log.txt")
+		specs = append(specs,
+			watchSpec{
+				key:         "serve|" + t.WorldUUID + "|" + servePath,
+				kind:        watchServe,
+				worldUUID:   t.WorldUUID,
+				worldName:   t.Name,
+				clusterName: cluster,
+				dirPath:     t.DirPath,
+				filePath:    servePath,
+				isMaster:    t.IsMaster,
+			},
+			watchSpec{
+				key:         "chat|" + t.WorldUUID + "|" + chatPath,
+				kind:        watchChat,
+				worldUUID:   t.WorldUUID,
+				worldName:   t.Name,
+				clusterName: cluster,
+				dirPath:     t.DirPath,
+				filePath:    chatPath,
+				isMaster:    t.IsMaster,
+			},
+		)
+	}
+	return specs
+}
+
+func (c *Collect) logTargets() (serveLogs, chatLogs []string) {
+	for _, t := range c.worldTargets() {
+		serveLogs = append(serveLogs, filepath.Join(t.DirPath, "server_log.txt"))
+		chatLogs = append(chatLogs, filepath.Join(t.DirPath, "server_chat_log.txt"))
+	}
+	return serveLogs, chatLogs
 }
 
 // Start begins log tailing under parent's lifetime. Calling Start while already
@@ -70,24 +308,69 @@ func (c *Collect) Start(parent context.Context) {
 	c.parent = parent
 	c.cancel = cancel
 	c.running = true
-	serveLogs, chatLogs := c.logTargetsLocked()
-	clusterName := c.clusterName
 	c.mu.Unlock()
 
-	for _, path := range serveLogs {
-		c.wg.Add(1)
-		go c.tailServeLog(ctx, path, clusterName)
-	}
-	for _, path := range chatLogs {
-		c.wg.Add(1)
-		go c.tailServerChatLog(ctx, path, clusterName)
-	}
+	c.wg.Add(1)
+	go c.run(ctx)
 }
 
-func (c *Collect) logTargetsLocked() (serveLogs, chatLogs []string) {
-	baseLogPath := c.baseLogPath
-	return []string{filepath.Join(baseLogPath, "Master", "server_log.txt")},
-		[]string{filepath.Join(baseLogPath, "Master", "server_chat_log.txt")}
+func (c *Collect) run(ctx context.Context) {
+	defer c.wg.Done()
+
+	var wg sync.WaitGroup
+	active := make(map[string]context.CancelFunc)
+	defer func() {
+		for _, cancel := range active {
+			cancel()
+		}
+		wg.Wait()
+	}()
+
+	c.mu.Lock()
+	refreshInterval := c.refreshInterval
+	c.mu.Unlock()
+	if refreshInterval <= 0 {
+		refreshInterval = defaultRefreshInterval
+	}
+
+	refresh := func() {
+		specs := c.watchSpecs()
+		desired := make(map[string]watchSpec, len(specs))
+		for _, spec := range specs {
+			desired[spec.key] = spec
+		}
+		for key, cancel := range active {
+			if _, ok := desired[key]; !ok {
+				cancel()
+				delete(active, key)
+			}
+		}
+		for key, spec := range desired {
+			if _, ok := active[key]; ok {
+				continue
+			}
+			wctx, wcancel := context.WithCancel(ctx)
+			active[key] = wcancel
+			watch := spec
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				c.tailWatch(wctx, watch)
+			}()
+		}
+	}
+
+	refresh()
+	ticker := time.NewTicker(refreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refresh()
+		}
+	}
 }
 
 // IsRunning reports whether log tailing is active.
@@ -130,7 +413,119 @@ func (c *Collect) ReCollect(baseLogPath, clusterName string) {
 	}
 }
 
-func (c *Collect) parseSpawnRequestLog(text, clusterName string) {
+func (c *Collect) pollIntervalValue() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pollInterval > 0 {
+		return c.pollInterval
+	}
+	return defaultPollInterval
+}
+
+func (c *Collect) tailWatch(ctx context.Context, spec watchSpec) {
+	log.Println("开始采集 path:", spec.filePath)
+	ticker := time.NewTicker(c.pollIntervalValue())
+	defer ticker.Stop()
+
+	var (
+		offset  int64
+		pending []byte
+		state   serveLogState
+	)
+	for {
+		c.pollLogFile(&offset, &pending, spec, &state)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *Collect) pollLogFile(offset *int64, pending *[]byte, spec watchSpec, state *serveLogState) {
+	f, err := os.Open(spec.filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			*offset = 0
+			*pending = nil
+		}
+		return
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return
+	}
+	size := st.Size()
+	if size < *offset {
+		*offset = 0
+		*pending = nil
+	}
+	if size == *offset {
+		return
+	}
+	if _, err := f.Seek(*offset, io.SeekStart); err != nil {
+		*offset = 0
+		*pending = nil
+		return
+	}
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		chunk, readErr := reader.ReadString('\n')
+		if len(chunk) > 0 {
+			*offset += int64(len(chunk))
+			if strings.HasSuffix(chunk, "\n") {
+				line := chunk
+				if len(*pending) > 0 {
+					line = string(*pending) + chunk
+					*pending = nil
+				}
+				line = strings.TrimSuffix(line, "\n")
+				line = strings.TrimSuffix(line, "\r")
+				c.handleLine(spec, state, line)
+			} else {
+				*pending = append(*pending, chunk...)
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+}
+
+func (c *Collect) handleLine(spec watchSpec, state *serveLogState, text string) {
+	if spec.kind == watchChat {
+		c.parseChatLog(text, spec.clusterName, spec.worldUUID)
+		return
+	}
+	if strings.Contains(text, "Spawn request") {
+		c.parseSpawnRequestLog(text, spec.clusterName, spec.worldUUID)
+	} else if strings.Contains(text, "# Generating") {
+		c.parseRegenerateLog(text, spec.clusterName, spec.worldUUID)
+	} else if strings.Contains(text, "New incoming connection") {
+		state.isNewConnect = true
+	}
+	if state.isNewConnect {
+		state.incoming = append(state.incoming, text)
+		state.which++
+		if state.which > 10 {
+			state.isNewConnect = false
+			state.which = 0
+			c.parseNewIncomingLog(state.incoming, spec.clusterName, spec.worldUUID)
+			state.incoming = nil
+		}
+	}
+}
+
+func extractLogTime(text string) string {
+	if m := logTimeRe.FindStringSubmatch(text); len(m) == 2 {
+		return m[1]
+	}
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func (c *Collect) parseSpawnRequestLog(text, clusterName, worldUUID string) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("玩家角色日志解析异常: %v", r)
@@ -142,18 +537,36 @@ func (c *Collect) parseSpawnRequestLog(text, clusterName string) {
 		return
 	}
 	spawn := model.Spawn{Name: strings.TrimSpace(matches[4]), Role: matches[3], Time: matches[1], ClusterName: clusterName}
-	if err := c.db.Create(&spawn).Error; err != nil {
-		log.Printf("插入玩家 Spawn 日志失败: %v", err)
+	if c.db != nil {
+		if err := c.db.Create(&spawn).Error; err != nil {
+			log.Printf("插入玩家 Spawn 日志失败: %v", err)
+		}
 	}
+	c.publish(Event{
+		Type:      "spawn",
+		Time:      matches[1],
+		WorldUUID: worldUUID,
+		Name:      spawn.Name,
+		Role:      spawn.Role,
+		Detail:    text,
+	})
 }
 
-func (c *Collect) parseRegenerateLog(clusterName string) {
-	if err := c.db.Create(&model.Regenerate{ClusterName: clusterName}).Error; err != nil {
-		log.Println("插入重生成日志失败:", err)
+func (c *Collect) parseRegenerateLog(text, clusterName, worldUUID string) {
+	if c.db != nil {
+		if err := c.db.Create(&model.Regenerate{ClusterName: clusterName}).Error; err != nil {
+			log.Println("插入重生成日志失败:", err)
+		}
 	}
+	c.publish(Event{
+		Type:      "regenerate",
+		Time:      extractLogTime(text),
+		WorldUUID: worldUUID,
+		Detail:    text,
+	})
 }
 
-func (c *Collect) parseNewIncomingLog(lines []string, clusterName string) {
+func (c *Collect) parseNewIncomingLog(lines []string, clusterName, worldUUID string) {
 	defer func() {
 		if err := recover(); err != nil {
 			log.Println("new incoming 日志解析异常:", err)
@@ -192,66 +605,22 @@ func (c *Collect) parseNewIncomingLog(lines []string, clusterName string) {
 			}
 		}
 	}
-	if err := c.db.Create(&connect).Error; err != nil {
-		log.Println("插入连接日志失败:", err)
-	}
-}
-
-func (c *Collect) tailServeLog(ctx context.Context, fileName, clusterName string) {
-	defer c.wg.Done()
-	log.Println("开始采集 path:", fileName)
-	tails, err := tail.TailFile(fileName, tail.Config{
-		ReOpen:    true,
-		Follow:    true,
-		Location:  &tail.SeekInfo{Offset: 0, Whence: 2},
-		MustExist: false,
-		Poll:      true,
-	})
-	if err != nil {
-		log.Println("文件监听失败", err)
-		return
-	}
-	defer tails.Stop()
-
-	var (
-		which        = 0
-		isNewConnect = false
-		incoming     []string
-	)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case line, ok := <-tails.Lines:
-			if !ok {
-				return
-			}
-			if line == nil {
-				continue
-			}
-			text := line.Text
-			if strings.Contains(text, "Spawn request") {
-				c.parseSpawnRequestLog(text, clusterName)
-			} else if strings.Contains(text, "# Generating") {
-				c.parseRegenerateLog(clusterName)
-			} else if strings.Contains(text, "New incoming connection") {
-				isNewConnect = true
-			}
-			if isNewConnect {
-				incoming = append(incoming, text)
-				which++
-				if which > 10 {
-					isNewConnect = false
-					which = 0
-					c.parseNewIncomingLog(incoming, clusterName)
-					incoming = nil
-				}
-			}
+	if c.db != nil {
+		if err := c.db.Create(&connect).Error; err != nil {
+			log.Println("插入连接日志失败:", err)
 		}
 	}
+	c.publish(Event{
+		Type:      "connect",
+		Time:      time.Now().UTC().Format(time.RFC3339),
+		WorldUUID: worldUUID,
+		Name:      connect.Name,
+		KuID:      connect.KuId,
+		Detail:    connect.Ip,
+	})
 }
 
-func (c *Collect) parseChatLog(text, clusterName string) {
+func (c *Collect) parseChatLog(text, clusterName, worldUUID string) {
 	defer func() {
 		if err := recover(); err != nil {
 			log.Println("玩家行为日志解析异常:", err)
@@ -259,21 +628,21 @@ func (c *Collect) parseChatLog(text, clusterName string) {
 	}()
 	switch {
 	case strings.Contains(text, "[Join Announcement]"):
-		c.parseJoin(text, clusterName)
+		c.parseJoin(text, clusterName, worldUUID, "join")
 	case strings.Contains(text, "[Leave Announcement]"):
-		c.parseJoin(text, clusterName)
+		c.parseJoin(text, clusterName, worldUUID, "leave")
 	case strings.Contains(text, "[Death Announcement]"):
-		c.parseDeath(text, clusterName)
+		c.parseDeath(text, clusterName, worldUUID, "death")
 	case strings.Contains(text, "[Resurrect Announcement]"):
-		c.parseDeath(text, clusterName)
+		c.parseDeath(text, clusterName, worldUUID, "respawn")
 	case strings.Contains(text, "[Say]"):
-		c.parseSay(text, clusterName)
+		c.parseSay(text, clusterName, worldUUID)
 	case strings.Contains(text, "[Announcement]"):
-		c.parseAnnouncement(text, clusterName)
+		c.parseAnnouncement(text, clusterName, worldUUID)
 	}
 }
 
-func (c *Collect) parseSay(text, clusterName string) {
+func (c *Collect) parseSay(text, clusterName, worldUUID string) {
 	matches := sayRe.FindStringSubmatch(text)
 	if len(matches) != 6 {
 		return
@@ -285,12 +654,23 @@ func (c *Collect) parseSay(text, clusterName string) {
 		Name: name, Role: spawn.Role, Action: action, ActionDesc: actionDesc, Time: t,
 		Ip: connect.Ip, KuId: kuId, SteamId: connect.SteamId, ClusterName: clusterName,
 	}
-	if err := c.db.Create(&playerLog).Error; err != nil {
-		log.Println("插入玩家日志失败:", err)
+	if c.db != nil {
+		if err := c.db.Create(&playerLog).Error; err != nil {
+			log.Println("插入玩家日志失败:", err)
+		}
 	}
+	c.publish(Event{
+		Type:      "chat",
+		Time:      t,
+		WorldUUID: worldUUID,
+		Name:      name,
+		KuID:      kuId,
+		Role:      spawn.Role,
+		Detail:    actionDesc,
+	})
 }
 
-func (c *Collect) parseDeath(text, clusterName string) {
+func (c *Collect) parseDeath(text, clusterName, worldUUID, eventType string) {
 	matches := announcementRe.FindStringSubmatch(text)
 	if len(matches) != 4 {
 		return
@@ -322,12 +702,23 @@ func (c *Collect) parseDeath(text, clusterName string) {
 		Name: name, Role: spawn.Role, Action: action, ActionDesc: actionDesc, Time: t,
 		Ip: connect.Ip, KuId: connect.KuId, SteamId: connect.SteamId, ClusterName: clusterName,
 	}
-	if err := c.db.Create(&playerLog).Error; err != nil {
-		log.Println("插入玩家日志失败:", err)
+	if c.db != nil {
+		if err := c.db.Create(&playerLog).Error; err != nil {
+			log.Println("插入玩家日志失败:", err)
+		}
 	}
+	c.publish(Event{
+		Type:      eventType,
+		Time:      t,
+		WorldUUID: worldUUID,
+		Name:      name,
+		KuID:      connect.KuId,
+		Role:      spawn.Role,
+		Detail:    actionDesc,
+	})
 }
 
-func (c *Collect) parseJoin(text, clusterName string) {
+func (c *Collect) parseJoin(text, clusterName, worldUUID, eventType string) {
 	matches := announcementRe.FindStringSubmatch(text)
 	if len(matches) != 4 {
 		return
@@ -339,12 +730,23 @@ func (c *Collect) parseJoin(text, clusterName string) {
 		Name: name, Role: spawn.Role, Action: action, Time: t,
 		Ip: connect.Ip, KuId: connect.KuId, SteamId: connect.SteamId, ClusterName: clusterName,
 	}
-	if err := c.db.Create(&playerLog).Error; err != nil {
-		log.Println("插入玩家日志失败:", err)
+	if c.db != nil {
+		if err := c.db.Create(&playerLog).Error; err != nil {
+			log.Println("插入玩家日志失败:", err)
+		}
 	}
+	c.publish(Event{
+		Type:      eventType,
+		Time:      t,
+		WorldUUID: worldUUID,
+		Name:      name,
+		KuID:      connect.KuId,
+		Role:      spawn.Role,
+		Detail:    action,
+	})
 }
 
-func (c *Collect) parseAnnouncement(text, clusterName string) {
+func (c *Collect) parseAnnouncement(text, clusterName, worldUUID string) {
 	matches := declareRe.FindStringSubmatch(text)
 	if len(matches) != 4 {
 		return
@@ -353,45 +755,25 @@ func (c *Collect) parseAnnouncement(text, clusterName string) {
 		Name: "-", Role: "-", Action: matches[2], ActionDesc: matches[3], Time: matches[1],
 		Ip: "-", KuId: "-", SteamId: "-", ClusterName: clusterName,
 	}
-	if err := c.db.Create(&playerLog).Error; err != nil {
-		log.Println("插入玩家日志失败:", err)
-	}
-}
-
-func (c *Collect) tailServerChatLog(ctx context.Context, fileName, clusterName string) {
-	defer c.wg.Done()
-	log.Println("开始采集 path:", fileName)
-	tails, err := tail.TailFile(fileName, tail.Config{
-		ReOpen:    true,
-		Follow:    true,
-		Location:  &tail.SeekInfo{Offset: 0, Whence: 2},
-		MustExist: false,
-		Poll:      true,
-	})
-	if err != nil {
-		log.Println("文件监听失败", err)
-		return
-	}
-	defer tails.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case line, ok := <-tails.Lines:
-			if !ok {
-				return
-			}
-			if line != nil {
-				c.parseChatLog(line.Text, clusterName)
-			}
+	if c.db != nil {
+		if err := c.db.Create(&playerLog).Error; err != nil {
+			log.Println("插入玩家日志失败:", err)
 		}
 	}
+	c.publish(Event{
+		Type:      "announce",
+		Time:      matches[1],
+		WorldUUID: worldUUID,
+		Detail:    matches[3],
+	})
 }
 
 func (c *Collect) getSpawnRole(name, clusterName string) *model.Spawn {
 	spawn := new(model.Spawn)
-	if err := c.db.Where("name LIKE ? and cluster_name = ?", "%"+name+"%", clusterName).Last(spawn).Error; err != nil {
+	if c.db == nil {
+		return spawn
+	}
+	if err := c.db.Where("name = ? and cluster_name = ?", name, clusterName).Last(spawn).Error; err != nil {
 		// no prior spawn record is normal for new players
 		return spawn
 	}
@@ -400,7 +782,10 @@ func (c *Collect) getSpawnRole(name, clusterName string) *model.Spawn {
 
 func (c *Collect) getConnectInfo(name, clusterName string) *model.Connect {
 	connect := new(model.Connect)
-	if err := c.db.Where("name LIKE ? and cluster_name = ?", "%"+name+"%", clusterName).Last(connect).Error; err != nil {
+	if c.db == nil {
+		return connect
+	}
+	if err := c.db.Where("name = ? and cluster_name = ?", name, clusterName).Last(connect).Error; err != nil {
 		return connect
 	}
 	return connect

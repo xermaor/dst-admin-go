@@ -95,5 +95,29 @@ docker pull ghcr.io/<owner>/dst-admin-go:latest
 Consulta [`scripts/docker/README.md`](scripts/docker/README.md) para variables de entorno, volúmenes
 recomendados y un ejemplo de `docker-compose.yml`.
 
+## Desarrollo y compilación del frontend
+
+El nuevo frontend está en `dst-manage-web/` y requiere Node 22 (>=22.12) con pnpm 10.34.10 activado mediante Corepack:
+
+```bash
+cd dst-manage-web
+corepack enable
+corepack prepare pnpm@10.34.10 --activate
+pnpm install --frozen-lockfile
+pnpm exec tsc -b
+pnpm run lint
+pnpm run test
+pnpm run build
+```
+
+La salida de compilación queda en `dst-manage-web/dist/` y debe copiarse a `./dist` en la raíz del repositorio para el servicio de archivos estáticos de Go:
+
+```bash
+cd ..
+rm -rf dist && cp -r dst-manage-web/dist dist
+```
+
+La documentación de la API está disponible en `/api/v2/openapi.json` (requiere iniciar sesión). Variables de entorno habituales: `DST_ADMIN_PORT`, `DST_ADMIN_DATA_DIR`, `DST_ADMIN_LUAJIT_RELEASE_DIR`, `DST_ADMIN_GITHUB_ACCESS`; las claves opcionales de `config.yml` como `luajitReleaseDir` y `githubAccess` pueden sobrescribirse con las variables correspondientes.
+
 ## Grupo de QQ
 ![QQ 群](docs/image/饥荒开服面板交流issue群聊二维码.png)

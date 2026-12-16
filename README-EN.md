@@ -83,5 +83,29 @@ set GOOS=linux
 go build -o dst-admin-go cmd/server/main.go
 ```
 
+## Frontend development and build
+
+The new frontend lives in `dst-manage-web/` and requires Node 22 (>=22.12) with pnpm 10.34.10 enabled through Corepack:
+
+```bash
+cd dst-manage-web
+corepack enable
+corepack prepare pnpm@10.34.10 --activate
+pnpm install --frozen-lockfile
+pnpm exec tsc -b
+pnpm run lint
+pnpm run test
+pnpm run build
+```
+
+The build output is written to `dst-manage-web/dist/` and must be synced to `./dist` at the repository root for Go static file serving:
+
+```bash
+cd ..
+rm -rf dist && cp -r dst-manage-web/dist dist
+```
+
+API documentation is available at `/api/v2/openapi.json` (login required). Common environment variables: `DST_ADMIN_PORT`, `DST_ADMIN_DATA_DIR`, `DST_ADMIN_LUAJIT_RELEASE_DIR`, `DST_ADMIN_GITHUB_ACCESS`; optional `config.yml` keys such as `luajitReleaseDir` and `githubAccess` can be overridden by the corresponding variables.
+
 ## QQ Group
 ![QQ 群](docs/image/饥荒开服面板交流issue群聊二维码.png)
