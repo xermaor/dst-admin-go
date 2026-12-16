@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*model.ModInfo, error) {
@@ -343,10 +345,22 @@ func (s *ModService) DeleteSetupWorkshop(clusterName string) error {
 	return nil
 }
 
-// SaveModInfo 保存模组信息
+// SaveModInfo 保存模组信息；相同 modId 已存在时更新原记录而不是插入重复行。
 func (s *ModService) SaveModInfo(modInfo *model.ModInfo) error {
 	if err := validateModID(modInfo.Modid); err != nil {
 		return err
+	}
+	if modInfo.ID == 0 {
+		var existing model.ModInfo
+		err := s.db.Where("modid = ?", modInfo.Modid).First(&existing).Error
+		switch {
+		case err == nil:
+			modInfo.ID = existing.ID
+			modInfo.CreatedAt = existing.CreatedAt
+			modInfo.DeletedAt = existing.DeletedAt
+		case !errors.Is(err, gorm.ErrRecordNotFound):
+			return err
+		}
 	}
 	return s.db.Save(modInfo).Error
 }
