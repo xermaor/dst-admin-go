@@ -1,6 +1,11 @@
 package levelConfig
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestLegacyRuntimeModeFromBin(t *testing.T) {
 	cases := map[int]string{
@@ -57,5 +62,38 @@ func TestRuntimeModeVMTypeRoundTrip(t *testing.T) {
 	}
 	if VMTypeFromRuntimeMode("unknown") != "" || RuntimeModeFromVMType("unknown") != "" {
 		t.Fatal("unknown modes must not map to a VM type")
+	}
+}
+
+func TestMigrateLegacyRuntimeModesMaterializesOnlyEmptyWorlds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "level.json")
+	original := `{"levelList":[{"name":"Forest","file":"Master"},{"name":"Caves","file":"Caves","runtimeMode":"arena-gc"}]}`
+	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := MigrateLegacyRuntimeModes(path, RuntimeModeLuaJIT)
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var migrated LevelConfig
+	if err := json.Unmarshal(raw, &migrated); err != nil {
+		t.Fatal(err)
+	}
+	if len(migrated.LevelList) != 2 || migrated.LevelList[0].RuntimeMode != RuntimeModeLuaJIT || migrated.LevelList[1].RuntimeMode != RuntimeModeArenaGC {
+		t.Fatalf("unexpected migrated modes: %+v", migrated.LevelList)
+	}
+	changed, err = MigrateLegacyRuntimeModes(path, RuntimeModeLuaJIT)
+	if err != nil || changed {
+		t.Fatalf("second migration changed=%v err=%v", changed, err)
+	}
+	missing := filepath.Join(dir, "missing.json")
+	changed, err = MigrateLegacyRuntimeModes(missing, RuntimeModeLuaJIT)
+	if err != nil || changed {
+		t.Fatalf("missing file changed=%v err=%v", changed, err)
 	}
 }

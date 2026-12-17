@@ -41,9 +41,10 @@ type Status struct {
 	Enabled        bool              `json:"enabled"`
 	Managed        bool              `json:"managed"`
 	Version        string            `json:"version"`
-	Directory      string            `json:"directory"`
-	Bin            int               `json:"bin"`
-	Config         string            `json:"config"`
+	Directory      string              `json:"directory"`
+	Arch           int                 `json:"arch"`
+	Bin            int                 `json:"bin"`
+	Config         string              `json:"config"`
 	DefaultConfig  string            `json:"default_config"`
 	DefaultVersion string            `json:"default_version"`
 	MetadataSource string            `json:"metadata_source"`
@@ -140,7 +141,7 @@ func (s *Service) DirectConnectHost(clusterName string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	config, dir, err := s.paths(clusterName)
-	if err != nil || !dstConfig.PerformancePatchEnabled(config.Bin) {
+	if err != nil || !config.PatchEnabled() {
 		return ""
 	}
 	metadata, err := libraryMetadata(filepath.Join(dir, libraryName))
@@ -180,10 +181,10 @@ func (s *Service) Get(clusterName string) (Status, error) {
 	if err != nil {
 		return result, err
 	}
-	result.Directory, result.Bin = dir, c.Bin
-	// The startup mode is the single source of truth for FL loading.
+	result.Directory, result.Arch, result.Bin = dir, c.LaunchArch(), c.Bin
+	// FL loading is controlled by the canonical cluster patch flag.
 	result.Managed = true
-	result.Enabled = dstConfig.PerformancePatchEnabled(c.Bin)
+	result.Enabled = c.PatchEnabled()
 	version, err := libraryVersion(filepath.Join(dir, libraryName))
 	if err == nil {
 		result.Installed, result.Version = true, version
@@ -267,9 +268,8 @@ func (s *Service) SetEnabled(clusterName string, enabled bool) error {
 		if metadata.Source != "patch" {
 			return fmt.Errorf("补丁未提供配置元数据，请先更新补丁")
 		}
-		base := dstConfig.BaseBin(c.Bin)
-		if base != 64 && base != 100 {
-			return fmt.Errorf("请先将游戏运行版本设为 Linux 64 位")
+		if c.LaunchArch() != dstConfig.Arch64 {
+			return fmt.Errorf("请先将服务器架构设为 64 位")
 		}
 		if strings.ContainsAny(dir, " :\t\r\n") {
 			return fmt.Errorf("补丁路径不能包含空白或冒号")
@@ -284,16 +284,11 @@ func (s *Service) SetEnabled(clusterName string, enabled bool) error {
 			return err
 		}
 	}
-	base := dstConfig.BaseBin(c.Bin)
-	if enabled {
-		if base == 100 {
-			c.Bin = dstConfig.BinLuaJITWithPatch
-		} else {
-			c.Bin = dstConfig.Bin64WithPatch
-		}
-	} else {
-		c.Bin = base
+	if c.Arch != dstConfig.Arch32 && c.Arch != dstConfig.Arch64 {
+		c.NormalizeLaunchConfig()
 	}
+	c.FlPatchEnabled = enabled
+	c.NormalizeLaunchConfig()
 	return s.config.SaveDstConfig(clusterName, c)
 }
 

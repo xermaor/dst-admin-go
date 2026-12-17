@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -82,5 +83,64 @@ func TestAppWiringAndLifecycle(t *testing.T) {
 	}
 	if w := serve(http.MethodGet, "/api/fleet/agents"); w.Code != http.StatusUnauthorized {
 		t.Fatalf("protected route status = %d, want 401", w.Code)
+	}
+}
+
+func TestAppMigratesLegacyLaunchConfigAndWorldModes(t *testing.T) {
+	dataDir := retryTempDir(t, "dst-app-legacy-*")
+	cfg := &config.Config{DataDir: dataDir, Db: "test.db", Port: "0"}
+	db, err := database.InitDB(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	storageRoot := retryTempDir(t, "dst-app-legacy-storage-*")
+	clusterDir := filepath.Join(storageRoot, "DoNotStarveTogether", "Cluster_1")
+	if err := os.MkdirAll(clusterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	levelJSON := filepath.Join(clusterDir, "level.json")
+	if err := os.WriteFile(levelJSON, []byte(`{"levelList":[{"name":"Forest","file":"Master"},{"name":"Caves","file":"Caves","runtimeMode":"arena-gc"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		"steamcmd=" + filepath.Join(dataDir, "steamcmd"),
+		"force_install_dir=" + filepath.Join(dataDir, "install"),
+		"cluster=Cluster_1",
+		"persistent_storage_root=" + storageRoot,
+		"conf_dir=DoNotStarveTogether",
+		"backup=" + filepath.Join(dataDir, "backup"),
+		"mod_download_path=" + filepath.Join(dataDir, "mods"),
+		"bin=200",
+		"beta=0",
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, dstConfig.DstConfigPath), []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = NewApp(cfg, db)
+
+	cfgSvc := dstConfig.NewDstConfig(cfg, db)
+	gotCfg, err := cfgSvc.GetDstConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCfg.LegacyConfig || gotCfg.Arch != dstConfig.Arch64 || !gotCfg.FlPatchEnabled || gotCfg.Bin != dstConfig.Bin64WithPatch {
+		t.Fatalf("legacy config was not normalized: %+v", gotCfg)
+	}
+	raw, err := os.ReadFile(levelJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, `"file":"Master","runVersion":0,"Version":0,"runtimeMode":"luajit"`) {
+		t.Fatalf("Master runtime mode was not migrated: %s", text)
+	}
+	if !strings.Contains(text, `"runtimeMode":"arena-gc"`) {
+		t.Fatalf("explicit world mode was lost: %s", text)
 	}
 }

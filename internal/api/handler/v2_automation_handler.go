@@ -534,6 +534,7 @@ type v2FLPatchStatusDTO struct {
 	Managed        bool                `json:"managed"`
 	Version        string              `json:"version"`
 	Directory      string              `json:"directory"`
+	Arch           int                 `json:"arch"`
 	Bin            int                 `json:"bin"`
 	Config         string              `json:"config"`
 	DefaultConfig  string              `json:"defaultConfig"`
@@ -581,6 +582,7 @@ func toV2FLPatchStatusDTO(status flpatch.Status) v2FLPatchStatusDTO {
 		Managed:        status.Managed,
 		Version:        status.Version,
 		Directory:      status.Directory,
+		Arch:           status.Arch,
 		Bin:            status.Bin,
 		Config:         status.Config,
 		DefaultConfig:  status.DefaultConfig,

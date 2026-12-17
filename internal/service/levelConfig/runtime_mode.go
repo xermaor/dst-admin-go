@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"dst-admin-go/internal/platform/fsutil"
@@ -91,6 +92,52 @@ func ReadLevelRuntimeMode(levelJSONPath, worldUUID string) (runtimeMode, lastRun
 		}
 	}
 	return "", ""
+}
+
+// MigrateLegacyRuntimeModes materializes the legacy cluster bin default into
+// worlds that do not have an explicit runtimeMode yet. Existing explicit modes
+// are never overwritten. A missing level.json is a no-op.
+func MigrateLegacyRuntimeModes(levelJSONPath, legacyMode string) (bool, error) {
+	legacyMode = strings.TrimSpace(legacyMode)
+	if legacyMode == "" {
+		return false, nil
+	}
+	data, err := os.ReadFile(levelJSONPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	var cfg LevelConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return false, err
+	}
+	changed := false
+	for i := range cfg.LevelList {
+		if strings.TrimSpace(cfg.LevelList[i].RuntimeMode) == "" {
+			cfg.LevelList[i].RuntimeMode = legacyMode
+			changed = true
+		}
+	}
+	if !changed {
+		return false, nil
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		return false, err
+	}
+	if err := fsutil.AtomicWriteFile(levelJSONPath, encoded, 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// MigrateLegacyRuntimeModes materializes the legacy cluster bin default for
+// the current cluster's level.json.
+func (p *LevelConfigUtils) MigrateLegacyRuntimeModes(clusterName, legacyMode string) (bool, error) {
+	levelJSONPath := filepath.Join(p.archive.ClusterPath(clusterName), "level.json")
+	return MigrateLegacyRuntimeModes(levelJSONPath, legacyMode)
 }
 
 // UpdateLevelRuntimeMode atomically updates runtimeMode and/or

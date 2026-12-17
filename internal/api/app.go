@@ -132,6 +132,7 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 	inventoryService := playerinventory.NewService(resolverService)
 	luajitService := luajit.NewService(dstConfigService)
 	luajitService.SetLeaseManager(leases)
+	luajitService.SetLevelService(levelService)
 	luajitService.SetCatalogURL(cfg.LuaJitCatalogURL)
 	luajitService.SetCacheDir(filepath.Join(cfg.DataDir, "luajit-releases"))
 	worldService := world.NewService(db, levelService, gameProcess)
@@ -148,6 +149,20 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 	clusterName := "Cluster_1"
 	if cfgErr == nil && clusterCfg.Cluster != "" {
 		clusterName = clusterCfg.Cluster
+	}
+	if cfgErr == nil && clusterCfg.LegacyConfig {
+		migrated := true
+		if clusterCfg.LegacyDefaultRuntimeMode != "" {
+			if _, err := levelConfigUtils.MigrateLegacyRuntimeModes(clusterName, clusterCfg.LegacyDefaultRuntimeMode); err != nil {
+				log.Println("迁移旧版世界运行模式失败，保留旧配置:", err)
+				migrated = false
+			}
+		}
+		if migrated {
+			if err := dstConfigService.SaveDstConfig("", clusterCfg); err != nil {
+				log.Println("迁移旧版服务端启动配置失败:", err)
+			}
+		}
 	}
 	var collector *collect.Collect
 	if resolverService != nil {

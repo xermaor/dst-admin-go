@@ -46,8 +46,11 @@ type v2DstConfigDTO struct {
 	Cluster                    string `json:"cluster"`
 	Backup                     string `json:"backup"`
 	ModDownloadPath            string `json:"modDownloadPath"`
-	Bin                        int    `json:"bin"`
-	Beta                       int    `json:"beta"`
+	Arch                       int    `json:"arch"`
+	FlPatchEnabled             bool   `json:"flPatchEnabled"`
+	// Bin is returned for older clients; prefer Arch and FlPatchEnabled.
+	Bin  int `json:"bin"`
+	Beta int `json:"beta"`
 	UgcDirectory               string `json:"ugcDirectory"`
 	PersistentStorageRoot      string `json:"persistentStorageRoot"`
 	ConfDir                    string `json:"confDir"`
@@ -63,6 +66,8 @@ func v2DstConfigDTOOf(cfg dstConfig.DstConfig) v2DstConfigDTO {
 		Cluster:                    cfg.Cluster,
 		Backup:                     cfg.Backup,
 		ModDownloadPath:            cfg.Mod_download_path,
+		Arch:                       cfg.LaunchArch(),
+		FlPatchEnabled:             cfg.PatchEnabled(),
 		Bin:                        cfg.Bin,
 		Beta:                       cfg.Beta,
 		UgcDirectory:               cfg.Ugc_directory,
@@ -81,8 +86,11 @@ type v2DstConfigUpdate struct {
 	Cluster                    *string `json:"cluster"`
 	Backup                     *string `json:"backup"`
 	ModDownloadPath            *string `json:"modDownloadPath"`
-	Bin                        *int    `json:"bin"`
-	Beta                       *int    `json:"beta"`
+	Arch                       *int    `json:"arch"`
+	FlPatchEnabled             *bool   `json:"flPatchEnabled"`
+	// Bin is accepted from older clients and mapped to Arch/FlPatchEnabled.
+	Bin  *int `json:"bin"`
+	Beta *int `json:"beta"`
 	UgcDirectory               *string `json:"ugcDirectory"`
 	PersistentStorageRoot      *string `json:"persistentStorageRoot"`
 	ConfDir                    *string `json:"confDir"`
@@ -113,6 +121,12 @@ func (u *v2DstConfigUpdate) validate() error {
 			return apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "bin 必须为 32、64、100、164 或 200")
 		}
 	}
+	if u.Arch != nil && *u.Arch != dstConfig.Arch32 && *u.Arch != dstConfig.Arch64 {
+		return apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "arch 必须为 32 或 64")
+	}
+	if u.Arch != nil && *u.Arch == dstConfig.Arch32 && u.FlPatchEnabled != nil && *u.FlPatchEnabled {
+		return apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "32 位架构不支持 FL 性能补丁")
+	}
 	if u.Beta != nil && *u.Beta != 0 && *u.Beta != 1 {
 		return apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "beta 必须为 0 或 1")
 	}
@@ -139,8 +153,22 @@ func (u *v2DstConfigUpdate) applyTo(cfg *dstConfig.DstConfig) {
 		cfg.Mod_download_path = *u.ModDownloadPath
 	}
 	if u.Bin != nil {
+		// Legacy mapping: 100/200 previously meant the default LuaJIT mode;
+		// that default is now represented per-world by runtimeMode.
+		cfg.Arch = dstConfig.ArchFromBin(*u.Bin)
+		cfg.FlPatchEnabled = dstConfig.PerformancePatchEnabled(*u.Bin)
 		cfg.Bin = *u.Bin
 	}
+	if u.Arch != nil {
+		cfg.Arch = *u.Arch
+	}
+	if u.FlPatchEnabled != nil {
+		cfg.FlPatchEnabled = *u.FlPatchEnabled
+	}
+	if cfg.Arch == dstConfig.Arch32 {
+		cfg.FlPatchEnabled = false
+	}
+	cfg.NormalizeLaunchConfig()
 	if u.Beta != nil {
 		cfg.Beta = *u.Beta
 	}
@@ -192,6 +220,16 @@ func (h *V2DstConfigHandler) Update(c *gin.Context) {
 		v2Audit(h.audits, c, pkgcontext.GetClusterName(c), "dst_config.update", "dst-config", "", err)
 		response.Fail(c, apperrors.Internal("获取 DST 配置失败", err))
 		return
+	}
+	if update.FlPatchEnabled != nil && *update.FlPatchEnabled {
+		arch := current.LaunchArch()
+		if update.Arch != nil {
+			arch = *update.Arch
+		}
+		if arch == dstConfig.Arch32 {
+			response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "32 位架构不支持 FL 性能补丁"))
+			return
+		}
 	}
 	update.applyTo(&current)
 	err = h.dstCfg.SaveDstConfig("", current)

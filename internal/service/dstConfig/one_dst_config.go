@@ -90,6 +90,11 @@ func (o *OneDstConfig) GetDstConfig(clusterName string) (DstConfig, error) {
 	if err != nil {
 		return dstConfig, err
 	}
+	legacyBin := 0
+	hasArch := false
+	hasFlPatch := false
+	parsedArch := 0
+	parsedFlPatch := false
 	for _, value := range data {
 		line := strings.TrimSpace(value)
 		if line == "" {
@@ -116,9 +121,22 @@ func (o *OneDstConfig) GetDstConfig(clusterName string) (DstConfig, error) {
 			dstConfig.Backup = val
 		case "mod_download_path":
 			dstConfig.Mod_download_path = val
+		case "arch":
+			arch, err := strconv.Atoi(val)
+			if err == nil && (arch == Arch32 || arch == Arch64) {
+				parsedArch = arch
+				hasArch = true
+			}
+		case "fl_patch_enabled":
+			enabled, err := strconv.ParseBool(val)
+			if err == nil {
+				parsedFlPatch = enabled
+				hasFlPatch = true
+			}
 		case "bin":
 			bin, _ := strconv.ParseInt(val, 10, 64)
 			dstConfig.Bin = int(bin)
+			legacyBin = int(bin)
 		case "beta":
 			beta, _ := strconv.ParseInt(val, 10, 64)
 			dstConfig.Beta = int(beta)
@@ -145,6 +163,28 @@ func (o *OneDstConfig) GetDstConfig(clusterName string) (DstConfig, error) {
 	}
 	if dstConfig.Bin == 0 {
 		dstConfig.Bin = 32
+		legacyBin = 32
+	}
+	if hasArch {
+		dstConfig.Arch = parsedArch
+		if hasFlPatch {
+			dstConfig.FlPatchEnabled = parsedFlPatch
+		} else {
+			dstConfig.FlPatchEnabled = PerformancePatchEnabled(legacyBin)
+		}
+		if dstConfig.Arch == Arch32 {
+			dstConfig.FlPatchEnabled = false
+		}
+		dstConfig.Bin = LegacyBin(dstConfig.Arch, dstConfig.FlPatchEnabled)
+	} else {
+		// Legacy file: derive the structured fields while keeping the original
+		// bin value so launch fallback behavior stays intact until migration.
+		dstConfig.LegacyConfig = true
+		dstConfig.Arch = ArchFromBin(legacyBin)
+		dstConfig.FlPatchEnabled = dstConfig.Arch == Arch64 && PerformancePatchEnabled(legacyBin)
+		if LegacyRuntimeModeFromBin(legacyBin) == legacyRuntimeModeLuaJIT {
+			dstConfig.LegacyDefaultRuntimeMode = legacyRuntimeModeLuaJIT
+		}
 	}
 	dstConfig.ContainerMode = os.Getenv("DST_ADMIN_CONTAINER_MODE") == "true"
 	dstConfig.FlPatchSupported = runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
@@ -195,6 +235,10 @@ func (o *OneDstConfig) SaveDstConfig(clusterName string, dstConfig DstConfig) er
 	if err != nil {
 		return err
 	}
+	if dstConfig.Arch != 0 && dstConfig.Arch != Arch32 && dstConfig.Arch != Arch64 {
+		return errors.New("服务器架构仅支持 32 或 64 位")
+	}
+	dstConfig.NormalizeLaunchConfig()
 	for _, value := range []string{
 		dstConfig.Steamcmd,
 		dstConfig.Force_install_dir,
@@ -239,6 +283,8 @@ func (o *OneDstConfig) SaveDstConfig(clusterName string, dstConfig DstConfig) er
 		"cluster=" + dstConfig.Cluster,
 		"backup=" + dstConfig.Backup,
 		"mod_download_path=" + dstConfig.Mod_download_path,
+		"arch=" + strconv.Itoa(dstConfig.Arch),
+		"fl_patch_enabled=" + strconv.FormatBool(dstConfig.FlPatchEnabled),
 		"bin=" + strconv.Itoa(dstConfig.Bin),
 		"beta=" + strconv.Itoa(dstConfig.Beta),
 	}

@@ -70,7 +70,7 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string, managed bool, 
 	if err != nil {
 		return err
 	}
-	bin := dstConfig.BaseBin(cluster.Bin)
+	bin := cluster.LaunchArch()
 	runtimeMode := ""
 	lastRuntimeMode := ""
 	if p.levelConfigUtils != nil {

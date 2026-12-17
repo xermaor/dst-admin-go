@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"dst-admin-go/internal/pkg/validate"
 	"dst-admin-go/internal/service/dstConfig"
+	"dst-admin-go/internal/service/level"
 	"dst-admin-go/internal/service/operation"
 	"encoding/hex"
 	"encoding/json"
@@ -55,6 +56,7 @@ type metadata struct {
 
 type Service struct {
 	config        dstConfig.Config
+	levelSvc      *level.LevelService
 	leases        *operation.LeaseManager
 	platformCheck func() error
 	httpClient    *http.Client
@@ -87,6 +89,12 @@ func NewService(config dstConfig.Config) *Service {
 
 func (s *Service) SetLeaseManager(leases *operation.LeaseManager) {
 	s.leases = leases
+}
+
+// SetLevelService enables the compatibility SetMode endpoint to update every
+// world's runtimeMode instead of mutating the deprecated cluster bin value.
+func (s *Service) SetLevelService(levelSvc *level.LevelService) {
+	s.levelSvc = levelSvc
 }
 
 func targetDir(config dstConfig.DstConfig) (string, error) {
@@ -129,7 +137,16 @@ func (s *Service) Status(clusterName string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	status := Status{Bin: config.Bin, Mode: modeName(config.Bin)}
+	mode := modeName(config.Bin)
+	if s.levelSvc != nil {
+		for _, lv := range s.levelSvc.GetLevelList(clusterName) {
+			if lv.RuntimeMode != "" {
+				mode = lv.RuntimeMode
+				break
+			}
+		}
+	}
+	status := Status{Bin: config.Bin, Mode: mode}
 	if err := s.platformCheck(); err != nil {
 		status.Supported = false
 		status.Reason = err.Error()
@@ -188,8 +205,8 @@ func (s *Service) Install(clusterName string, reader io.ReaderAt, size int64) (S
 	return s.Status(clusterName)
 }
 
-// SetMode switches between original Game Lua and LuaJIT startup modes while
-// preserving the performance-patch flag when possible.
+// SetMode is the legacy cluster-wide compatibility endpoint. It now writes an
+// explicit runtimeMode for every world instead of mutating the deprecated bin.
 func (s *Service) SetMode(clusterName, mode string) (Status, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode != "game" && mode != "luajit" {
@@ -204,29 +221,18 @@ func (s *Service) SetMode(clusterName, mode string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	base := dstConfig.BaseBin(config.Bin)
-	switch mode {
-	case "luajit":
-		if base == 100 {
-			return s.Status(clusterName)
-		}
-		if dstConfig.PerformancePatchEnabled(config.Bin) {
-			config.Bin = dstConfig.BinLuaJITWithPatch
-		} else {
-			config.Bin = 100
-		}
-	case "game":
-		if base == 64 && !dstConfig.PerformancePatchEnabled(config.Bin) {
-			return s.Status(clusterName)
-		}
-		if dstConfig.PerformancePatchEnabled(config.Bin) {
-			config.Bin = dstConfig.Bin64WithPatch
-		} else {
-			config.Bin = 64
-		}
+	if mode == "luajit" && config.LaunchArch() != dstConfig.Arch64 {
+		return Status{}, errors.New("LuaJIT 需要 64 位服务器架构")
 	}
-	if err := s.config.SaveDstConfig(clusterName, config); err != nil {
-		return Status{}, err
+	if s.levelSvc == nil {
+		return Status{}, errors.New("世界运行模式服务未初始化，请通过 LuaJIT 管理页按世界设置运行模式")
+	}
+	levels := s.levelSvc.GetLevelList(clusterName)
+	for i := range levels {
+		levels[i].RuntimeMode = mode
+		if err := s.levelSvc.UpdateLevel(clusterName, &levels[i]); err != nil {
+			return Status{}, err
+		}
 	}
 	return s.Status(clusterName)
 }

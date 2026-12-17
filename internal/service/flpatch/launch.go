@@ -10,8 +10,8 @@ import (
 	"dst-admin-go/internal/service/dstConfig"
 )
 
-// LaunchSettings controls FL from the selected startup mode. LuaJIT keeps its
-// existing launcher and environment in both mode 100 and mode 200.
+// LaunchSettings controls FL loading from the canonical cluster patch flag.
+// LuaJIT launcher/environment selection is handled independently per world.
 func (s *Service) LaunchSettings(clusterName string) (managed bool, enabled bool, env []string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -20,7 +20,7 @@ func (s *Service) LaunchSettings(clusterName string) (managed bool, enabled bool
 		if err != nil {
 			return false, false, nil, err
 		}
-		if dstConfig.PerformancePatchEnabled(c.Bin) {
+		if c.PatchEnabled() {
 			return false, false, nil, fmt.Errorf("性能补丁仅支持 Linux x86-64")
 		}
 		return false, false, nil, nil
@@ -29,7 +29,7 @@ func (s *Service) LaunchSettings(clusterName string) (managed bool, enabled bool
 	if err != nil {
 		return false, false, nil, err
 	}
-	enabled = dstConfig.PerformancePatchEnabled(c.Bin)
+	enabled = c.PatchEnabled()
 	if enabled {
 		if strings.ContainsAny(dir, " :\t\r\n") {
 			return true, false, nil, fmt.Errorf("补丁路径不能包含空白或冒号")
@@ -61,7 +61,7 @@ func (s *Service) LaunchSettings(clusterName string) (managed bool, enabled bool
 	} else {
 		env = append(env, "FL_SERVER_PATCH_ENABLED=0")
 	}
-	if base := dstConfig.BaseBin(c.Bin); base == 64 || base == 100 {
+	if c.LaunchArch() == dstConfig.Arch64 {
 		libDir := filepath.Join(filepath.Dir(dir), "lib64")
 		if value := os.Getenv("LD_LIBRARY_PATH"); value != "" {
 			libDir += ":" + value

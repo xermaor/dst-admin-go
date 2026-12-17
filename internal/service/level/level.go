@@ -253,6 +253,12 @@ func (l *LevelService) UpdateLevel(clusterName string, level *levelConfig.LevelI
 	for i := range levelConfig.LevelList {
 		if level.Uuid == levelConfig.LevelList[i].File {
 			levelConfig.LevelList[i].Name = level.LevelName
+			if level.RuntimeMode != "" {
+				levelConfig.LevelList[i].RuntimeMode = level.RuntimeMode
+			}
+			if level.LastRuntimeMode != "" {
+				levelConfig.LevelList[i].LastRuntimeMode = level.LastRuntimeMode
+			}
 			found = true
 			break
 		}

@@ -1206,6 +1206,9 @@ func (s *Service) Mode(ctx context.Context, worldUUID, mode string) (ModeResult,
 		if actual == "" && isValidMode(storedLast) {
 			actual = storedLast
 		}
+		if actual == "" && isValidMode(lv.RuntimeMode) {
+			actual = lv.RuntimeMode
+		}
 		if actual == "" {
 			actual = LegacyModeFromBin(s.clusterConfig(cluster).Bin)
 		}

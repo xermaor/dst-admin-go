@@ -7,8 +7,20 @@ type DstConfig struct {
 	Cluster                    string `json:"cluster"`
 	Backup                     string `json:"backup"`
 	Mod_download_path          string `json:"mod_download_path"`
-	Bin                        int    `json:"bin"`
-	Beta                       int    `json:"beta"`
+	// Arch is the canonical server launcher architecture (32 or 64).
+	Arch int `json:"arch"`
+	// FlPatchEnabled controls the FL performance patch on 64-bit Linux x86-64.
+	FlPatchEnabled bool `json:"fl_patch_enabled"`
+	// Bin is a deprecated compatibility field derived from Arch and FlPatchEnabled.
+	// Legacy files may still contain 100/200; see LegacyDefaultRuntimeMode.
+	Bin  int `json:"bin"`
+	Beta int `json:"beta"`
+
+	// LegacyDefaultRuntimeMode is populated when a legacy bin=100/200 file is
+	// read and the world runtime modes have not been migrated yet.
+	LegacyDefaultRuntimeMode string `json:"-"`
+	// LegacyConfig reports whether the file predates the structured launch fields.
+	LegacyConfig bool `json:"-"`
 
 	Ugc_directory string `json:"ugc_directory"`
 	// 根目录位置

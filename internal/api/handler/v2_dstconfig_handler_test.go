@@ -119,6 +119,8 @@ func TestV2DstConfigHandlerGet(t *testing.T) {
 		"cluster":                    "Cluster_1",
 		"backup":                     filepath.Join(env.dir, "backup"),
 		"modDownloadPath":            filepath.Join(env.dir, "mods"),
+		"arch":                       float64(32),
+		"flPatchEnabled":             false,
 		"bin":                        float64(32),
 		"beta":                       float64(0),
 		"ugcDirectory":               filepath.Join(env.dir, "ugc"),
@@ -176,6 +178,8 @@ func TestV2DstConfigHandlerUpdateGuards(t *testing.T) {
 			{"cluster traversal", `{"cluster":"../evil"}`},
 			{"cluster slash", `{"cluster":"bad/cluster"}`},
 			{"invalid bin", `{"bin":77}`},
+			{"invalid arch", `{"arch":128}`},
+			{"32-bit patch", `{"arch":32,"flPatchEnabled":true}`},
 			{"invalid beta", `{"beta":2}`},
 			{"newline in steamcmd", `{"steamcmd":"/opt/bad\npath"}`},
 			{"carriage return in backup", `{"backup":"/opt/bad\rpath"}`},
@@ -196,7 +200,7 @@ func TestV2DstConfigHandlerUpdateGuards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Cluster != "Cluster_1" || cfg.Bin != 32 || cfg.Beta != 0 {
+		if cfg.Cluster != "Cluster_1" || cfg.Arch != dstConfig.Arch32 || cfg.FlPatchEnabled || cfg.Bin != 32 || cfg.Beta != 0 {
 			t.Fatalf("rejected updates must not persist: %+v", cfg)
 		}
 	})
@@ -209,7 +213,7 @@ func TestV2DstConfigHandlerPartialUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	body := `{"cluster":"Cluster_2","bin":100,"beta":1,"ugcDirectory":"/opt/ugc2","containerMode":true,"flPatchSupported":true}`
+	body := `{"cluster":"Cluster_2","arch":64,"flPatchEnabled":true,"beta":1,"ugcDirectory":"/opt/ugc2","containerMode":true,"flPatchSupported":true}`
 	w := v2DstConfigRequest(t, env.router, http.MethodPut, "/api/v2/dst-config", body, map[string]string{"Idempotency-Key": "update-1"})
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
@@ -219,7 +223,8 @@ func TestV2DstConfigHandlerPartialUpdate(t *testing.T) {
 	if !ok {
 		t.Fatalf("data missing: %s", w.Body.String())
 	}
-	if data["cluster"] != "Cluster_2" || data["bin"] != float64(100) || data["beta"] != float64(1) || data["ugcDirectory"] != "/opt/ugc2" {
+	if data["cluster"] != "Cluster_2" || data["arch"] != float64(64) || data["flPatchEnabled"] != true ||
+		data["bin"] != float64(164) || data["beta"] != float64(1) || data["ugcDirectory"] != "/opt/ugc2" {
 		t.Fatalf("updated fields mismatch: %s", w.Body.String())
 	}
 	if data["steamcmd"] != before.Steamcmd || data["forceInstallDir"] != before.Force_install_dir {
@@ -241,7 +246,8 @@ func TestV2DstConfigHandlerPartialUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.Cluster != "Cluster_2" || after.Bin != 100 || after.Beta != 1 || after.Ugc_directory != "/opt/ugc2" {
+	if after.Cluster != "Cluster_2" || after.Arch != dstConfig.Arch64 || !after.FlPatchEnabled ||
+		after.Bin != dstConfig.Bin64WithPatch || after.Beta != 1 || after.Ugc_directory != "/opt/ugc2" {
 		t.Fatalf("persisted update mismatch: %+v", after)
 	}
 	if after.Steamcmd != before.Steamcmd || after.Backup != before.Backup {
@@ -264,5 +270,24 @@ func TestV2DstConfigHandlerPartialUpdate(t *testing.T) {
 	}
 	if rows[0].Result != "success" || rows[0].Detail != "" {
 		t.Fatalf("unexpected audit row: %+v", rows[0])
+	}
+}
+
+func TestV2DstConfigHandlerLegacyBinCompatibility(t *testing.T) {
+	env := newV2DstConfigTestEnv(t)
+	w := v2DstConfigRequest(t, env.router, http.MethodPut, "/api/v2/dst-config", `{"bin":100}`, map[string]string{"Idempotency-Key": "legacy-bin"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	data, _ := v2DstConfigEnvelope(t, w)["data"].(map[string]any)
+	if data["arch"] != float64(64) || data["flPatchEnabled"] != false || data["bin"] != float64(64) {
+		t.Fatalf("legacy bin mapping mismatch: %s", w.Body.String())
+	}
+	cfg, err := env.svc.GetDstConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Arch != dstConfig.Arch64 || cfg.FlPatchEnabled || cfg.Bin != 64 {
+		t.Fatalf("persisted legacy mapping mismatch: %+v", cfg)
 	}
 }
