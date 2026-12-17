@@ -3,10 +3,12 @@ package playerinventory
 import (
 	"bytes"
 	"compress/flate"
+	"crypto/sha256"
 	"dst-admin-go/internal/pkg/utils/luaUtils"
 	"dst-admin-go/internal/pkg/validate"
 	"dst-admin-go/internal/service/archive"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,36 +25,13 @@ const (
 	maxDecodedSize = int64(8 << 20)
 	maxDepth       = 6
 	maxItems       = 512
+	maxOutputBytes = 160 << 10
 )
 
 var (
 	sessionPattern  = regexp.MustCompile(`^[A-Fa-f0-9]{16}$`)
 	snapshotPattern = regexp.MustCompile(`^[0-9]{10}$`)
 )
-
-type Item struct {
-	Slot     string                 `json:"slot"`
-	Prefab   string                 `json:"prefab"`
-	Name     string                 `json:"name,omitempty"`
-	Count    float64                `json:"count,omitempty"`
-	Metrics  map[string]interface{} `json:"metrics,omitempty"`
-	Contents []Item                 `json:"contents,omitempty"`
-}
-
-type Result struct {
-	PlayerID   string    `json:"playerId"`
-	LevelName  string    `json:"levelName"`
-	SessionID  string    `json:"sessionId"`
-	FileName   string    `json:"fileName"`
-	CapturedAt time.Time `json:"capturedAt"`
-	Character  string    `json:"character,omitempty"`
-	Equipment  []Item    `json:"equipment"`
-	Inventory  []Item    `json:"inventory"`
-	ActiveItem *Item     `json:"activeItem,omitempty"`
-	Warnings   []string  `json:"warnings"`
-	Partial    bool      `json:"partial"`
-	Source     string    `json:"source"`
-}
 
 type Service struct {
 	archive *archive.PathResolver
@@ -170,33 +149,97 @@ func latestSession(levelPath, requested string) (string, error) {
 	return candidates[0].name, nil
 }
 
-func latestPlayerFile(sessionPath, kuId string) (string, os.FileInfo, error) {
-	for _, dirName := range []string{kuId + "_", kuId} {
-		dir := filepath.Join(sessionPath, dirName)
-		entries, err := os.ReadDir(dir)
+// EncodedUserDirectory reproduces the native KU ID directory encoding used by
+// newer DST player snapshots.
+func EncodedUserDirectory(id string) (string, error) {
+	if !validate.KuID(id) || len(id) != 11 {
+		return "", errors.New("无效的玩家存档目录")
+	}
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+	const output = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+	var bits uint64
+	for _, c := range id[:2] + id[3:] {
+		index := strings.IndexRune(alphabet, c)
+		if index < 0 {
+			return "", errors.New("无效的玩家存档目录")
+		}
+		bits = bits<<6 | uint64(index)
+	}
+	var result [12]byte
+	for i := 11; i >= 0; i-- {
+		result[i] = output[bits&31]
+		bits >>= 5
+	}
+	return string(result[:]), nil
+}
+
+func userDirectoryNames(kuID string) []string {
+	names := []string{kuID + "_", kuID}
+	if encoded, err := EncodedUserDirectory(kuID); err == nil && encoded != kuID {
+		names = append(names, encoded)
+	}
+	return names
+}
+
+func latestSnapshotFile(dir string) (string, os.FileInfo, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil, nil
+		}
+		return "", nil, err
+	}
+	var latestName string
+	var latestInfo os.FileInfo
+	for _, entry := range entries {
+		if entry.IsDir() || !snapshotPattern.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		var latestName string
-		var latestInfo os.FileInfo
-		for _, entry := range entries {
-			if entry.IsDir() || !snapshotPattern.MatchString(entry.Name()) {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-			if latestInfo == nil || info.ModTime().After(latestInfo.ModTime()) {
-				latestInfo = info
-				latestName = entry.Name()
-			}
-		}
-		if latestInfo != nil {
-			return filepath.Join(dir, latestName), latestInfo, nil
+		if latestInfo == nil || info.ModTime().After(latestInfo.ModTime()) {
+			latestInfo = info
+			latestName = entry.Name()
 		}
 	}
-	return "", nil, errors.New("未找到玩家存档快照")
+	return latestName, latestInfo, nil
+}
+
+type saveCandidate struct {
+	dirName    string
+	fileName   string
+	info       os.FileInfo
+	sourceID   string
+	sessionID  string
+	modifiedAt time.Time
+}
+
+func findSaveCandidates(sessionRoot, levelName, sessionID, kuID string) ([]saveCandidate, error) {
+	var out []saveCandidate
+	for _, dirName := range userDirectoryNames(kuID) {
+		dirPath := filepath.Join(sessionRoot, dirName)
+		name, info, err := latestSnapshotFile(dirPath)
+		if err != nil {
+			return nil, err
+		}
+		if name == "" || info == nil {
+			continue
+		}
+		sum := sha256.Sum256([]byte(levelName + "/" + sessionID + "/" + dirName))
+		out = append(out, saveCandidate{
+			dirName: dirName, fileName: name, info: info,
+			sourceID: hex.EncodeToString(sum[:]), sessionID: sessionID, modifiedAt: info.ModTime().UTC(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].modifiedAt.Equal(out[j].modifiedAt) {
+			return out[i].dirName < out[j].dirName
+		}
+		return out[i].modifiedAt.After(out[j].modifiedAt)
+	})
+	return out, nil
 }
 
 func mapOf(v interface{}) map[string]interface{} {
@@ -220,10 +263,20 @@ func valueFloat(v interface{}) (float64, bool) {
 	return 0, false
 }
 
+func valueInt(v interface{}) (int, bool) {
+	f, ok := valueFloat(v)
+	if !ok || f < 0 || f > 4096 || f != float64(int(f)) {
+		return 0, false
+	}
+	return int(f), true
+}
+
 type parser struct {
 	nodes   int
+	bytes   int
 	partial bool
 	warns   []string
+	limits  []string
 }
 
 func (p *parser) warn(msg string) {
@@ -236,13 +289,24 @@ func (p *parser) warn(msg string) {
 	p.warns = append(p.warns, msg)
 }
 
-func (p *parser) parseSlots(table map[string]interface{}, depth int) []Item {
+func (p *parser) limit(code string) {
+	p.warn(limitCode(code))
+	p.partial = true
+	for _, existing := range p.limits {
+		if existing == code {
+			return
+		}
+	}
+	p.limits = append(p.limits, code)
+}
+
+func (p *parser) parseSlots(table map[string]interface{}, path string, depth int) []Item {
 	items := []Item{}
 	if table == nil {
 		return items
 	}
 	if depth > maxDepth {
-		p.warn("容器嵌套超过深度限制")
+		p.limit("DEPTH_LIMIT")
 		return items
 	}
 	keys := make([]string, 0, len(table))
@@ -260,11 +324,11 @@ func (p *parser) parseSlots(table map[string]interface{}, depth int) []Item {
 		if raw == nil {
 			continue
 		}
-		if item, ok := p.parseItem(raw, key, depth); ok {
+		if item, ok := p.parseItem(raw, key, path+"/"+key, depth); ok {
 			items = append(items, item)
 		}
 		if p.nodes >= maxItems {
-			p.warn("物品数量达到上限")
+			p.limit("ITEM_LIMIT")
 			break
 		}
 	}
@@ -283,9 +347,13 @@ func isDigits(s string) bool {
 	return true
 }
 
-func (p *parser) parseItem(raw map[string]interface{}, slot string, depth int) (Item, bool) {
-	if p.nodes >= maxItems || depth > maxDepth {
-		p.warn("物品数量或深度达到上限")
+func (p *parser) parseItem(raw map[string]interface{}, slot, nodePath string, depth int) (Item, bool) {
+	if p.nodes >= maxItems {
+		p.limit("ITEM_LIMIT")
+		return Item{}, false
+	}
+	if depth > maxDepth {
+		p.limit("DEPTH_LIMIT")
 		return Item{}, false
 	}
 	prefab := valueString(raw["prefab"])
@@ -293,77 +361,162 @@ func (p *parser) parseItem(raw map[string]interface{}, slot string, depth int) (
 		return Item{}, false
 	}
 	p.nodes++
-	item := Item{Slot: slot, Prefab: prefab, Name: prefab}
+	p.bytes += len(prefab) + len(nodePath) + 64
+	if p.bytes > maxOutputBytes {
+		p.limit("BYTE_LIMIT")
+		return Item{}, false
+	}
+	item := Item{
+		NodeID:       nodePath,
+		Slot:         slot,
+		Prefab:       prefab,
+		Name:         prefab,
+		NameSource:   "prefab",
+		Count:        new(float64(1)),
+		RecordSource: RecordSourceSerialized,
+	}
 	data := mapOf(raw["data"])
 	if data != nil {
-		if named := mapOf(data["named"]); named != nil {
+		named := mapOf(data["named"])
+		if named != nil {
 			if name := valueString(named["name"]); name != "" {
 				item.Name = name
+				item.NameSource = "saved_name"
 			}
 		}
 		if stack := mapOf(data["stackable"]); stack != nil {
-			if count, ok := valueFloat(stack["stack"]); ok {
-				item.Count = count
+			if count, ok := valueFloat(stack["stack"]); ok && count >= 1 {
+				item.Count = new(count)
+			} else {
+				item.Count = nil
+				item.Warnings = append(item.Warnings, "INVALID_COUNT")
+				p.limit("INVALID_COUNT")
 			}
 		}
-		if item.Count == 0 {
-			item.Count = 1
-		}
-		item.Metrics = map[string]interface{}{}
-		for metric, spec := range map[string]struct {
+		for _, spec := range []struct {
+			name  string
 			table string
 			key   string
+			unit  string
 		}{
-			"perishable": {"perishable", "time"},
-			"fuel":       {"fueled", "fuel"},
-			"condition":  {"armor", "condition"},
-			"uses":       {"finiteuses", "uses"},
+			{"perishable", "perishable", "time", "seconds"},
+			{"fuel", "fueled", "fuel", "fuel"},
+			{"condition", "armor", "condition", "condition"},
+			{"uses", "finiteuses", "uses", "uses"},
 		} {
-			if tbl := mapOf(data[spec.table]); tbl != nil {
-				if val, ok := valueFloat(tbl[spec.key]); ok {
-					item.Metrics[metric] = val
+			tbl := mapOf(data[spec.table])
+			if tbl == nil {
+				continue
+			}
+			if val, ok := valueFloat(tbl[spec.key]); ok {
+				if item.Metrics == nil {
+					item.Metrics = map[string]Metric{}
+				}
+				item.Metrics[spec.name] = Metric{
+					Value: new(val), Unit: spec.unit,
+					Availability: AvailabilityValueOnly, Reason: "MAXIMUM_NOT_SAVED",
 				}
 			}
 		}
-		if len(item.Metrics) == 0 {
-			item.Metrics = nil
-		}
 		if container := mapOf(data["container"]); container != nil {
-			contents := p.parseSlots(container, depth+1)
+			item.ContainerKind = "container"
+			if count, ok := valueInt(container["maxslots"]); ok {
+				item.SlotCount = &count
+			} else if count, ok := valueInt(container["numslots"]); ok {
+				item.SlotCount = &count
+			}
+			slots := mapOf(container["items"])
+			if slots == nil {
+				slots = container
+			}
+			contents := p.parseSlots(slots, nodePath+"/container", depth+1)
 			if len(contents) > 0 {
-				item.Contents = contents
+				item.Contents = append(item.Contents, contents...)
+			}
+		}
+		if bundle := mapOf(data["unwrappable"]); bundle != nil {
+			item.ContainerKind = "bundle"
+			slots := mapOf(bundle["items"])
+			if slots == nil {
+				slots = bundle
+			}
+			contents := p.parseSlots(slots, nodePath+"/bundle", depth+1)
+			if len(contents) > 0 {
+				item.Contents = append(item.Contents, contents...)
+			}
+		}
+		if holder := mapOf(data["inventoryitemholder"]); holder != nil {
+			item.ContainerKind = "holder"
+			if held := mapOf(holder["item"]); held != nil {
+				if child, ok := p.parseItem(held, "holder", nodePath+"/holder", depth+1); ok {
+					item.Contents = append(item.Contents, child)
+				}
 			}
 		}
 	}
 	return item, true
 }
 
-// ReadSave parses the latest player snapshot for kuId without executing Lua on
-// the host: the decoded payload is evaluated in the sandboxed Lua state.
+// ReadSave parses the latest player snapshot for kuId without modifying it.
 func (s *Service) ReadSave(levelPath, levelName, kuId, requestedSession string) (Result, error) {
+	return s.ReadSaveWithOptions(levelPath, levelName, kuId, SaveOptions{SessionID: requestedSession})
+}
+
+// ReadSaveWithOptions resolves a saved player snapshot source and parses its
+// inventory payload without executing game code.
+func (s *Service) ReadSaveWithOptions(levelPath, levelName, kuId string, opts SaveOptions) (Result, error) {
 	result := Result{
-		PlayerID:  kuId,
-		LevelName: levelName,
-		Equipment: []Item{},
-		Inventory: []Item{},
-		Warnings:  []string{},
-		Source:    "save",
+		PlayerID:      kuId,
+		LevelName:     levelName,
+		Equipment:     []Item{},
+		Inventory:     []Item{},
+		Warnings:      []string{},
+		LimitsReached: []string{},
+		Status:        StatusComplete,
+		Coverage:      CoverageStandardComponents,
+		Source:        "save",
+		TimeSource:    "file_modified",
 	}
 	if !validate.KuID(kuId) {
 		return result, errors.New("无效的玩家 KU ID")
 	}
-	sessionID, err := latestSession(levelPath, requestedSession)
+	sessionID, err := latestSession(levelPath, opts.SessionID)
 	if err != nil {
 		return result, err
 	}
 	result.SessionID = sessionID
 	sessionPath := filepath.Join(levelPath, "save", "session", sessionID)
-	filePath, info, err := latestPlayerFile(sessionPath, kuId)
+	candidates, err := findSaveCandidates(sessionPath, levelName, sessionID, kuId)
 	if err != nil {
 		return result, err
 	}
-	result.FileName = filepath.Base(filePath)
-	result.CapturedAt = info.ModTime()
+	if len(candidates) == 0 {
+		return result, errors.New("未找到玩家存档快照")
+	}
+	for _, c := range candidates {
+		modified := c.modifiedAt
+		result.Candidates = append(result.Candidates, Candidate{
+			SourceID: c.sourceID, WorldID: levelName, WorldName: levelName,
+			SessionID: c.sessionID, FileModifiedAt: &modified,
+		})
+	}
+	var selected *saveCandidate
+	if opts.SourceID != "" {
+		for i := range candidates {
+			if candidates[i].sourceID == opts.SourceID {
+				selected = &candidates[i]
+				break
+			}
+		}
+		if selected == nil {
+			return result, ErrSourceNotFound
+		}
+	} else if len(candidates) == 1 {
+		selected = &candidates[0]
+	} else {
+		return result, &AmbiguousSourceError{Candidates: result.Candidates}
+	}
+	filePath := filepath.Join(sessionPath, selected.dirName, selected.fileName)
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return result, err
@@ -381,21 +534,36 @@ func (s *Service) ReadSave(levelPath, levelName, kuId, requestedSession string) 
 	if err != nil {
 		return result, fmt.Errorf("解析玩家存档失败: %w", err)
 	}
+	result.FileName = selected.fileName
+	result.SourceID = selected.sourceID
+	result.CapturedAt = selected.modifiedAt
+	result.FileModifiedAt = &selected.modifiedAt
 	result.Character = valueString(root["prefab"])
 	inv := mapOf(mapOf(root["data"])["inventory"])
 	if inv == nil {
 		return result, errors.New("存档缺少 inventory 结构")
 	}
 	p := &parser{}
-	result.Equipment = p.parseSlots(mapOf(inv["equip"]), 0)
-	result.Inventory = p.parseSlots(mapOf(inv["items"]), 0)
+	result.Equipment = p.parseSlots(mapOf(inv["equip"]), "equipment", 0)
+	result.Inventory = p.parseSlots(mapOf(inv["items"]), "inventory", 0)
 	if active := mapOf(inv["activeitem"]); active != nil {
-		if item, ok := p.parseItem(active, "active", 0); ok {
+		if item, ok := p.parseItem(active, "active", "active", 0); ok {
 			result.ActiveItem = &item
 		}
 	}
 	result.Partial = p.partial
+	if p.partial {
+		result.Status = StatusPartial
+	}
 	result.Warnings = p.warns
+	if result.Warnings == nil {
+		result.Warnings = []string{}
+	}
+	result.LimitsReached = p.limits
+	if result.LimitsReached == nil {
+		result.LimitsReached = []string{}
+	}
+	result.Empty = !result.Partial && len(result.Equipment) == 0 && len(result.Inventory) == 0 && result.ActiveItem == nil
 	return result, nil
 }
 

@@ -69,20 +69,94 @@ local function safe(fn, d)
     return d
 end
 
-local function pct(cur, max)
-    if type(cur) == 'number' and type(max) == 'number' and max > 0 then
-        return math.floor(cur / max * 100 + 0.5)
-    end
-    return 0
+local function component(p, name)
+    return safe(function()
+        return p.components[name]
+    end, nil)
 end
 
-local function equip(p, slot)
-    return safe(function()
-        local inv = p.components.inventory
-        if not inv then
-            return ''
+local function field_state(fields, name, availability, reason)
+    fields[name] = { availability = availability, reason = reason }
+end
+
+local function fields_json(fields)
+    local keys = {}
+    for k in pairs(fields) do
+        keys[#keys + 1] = k
+    end
+    table.sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+        local state = fields[k]
+        local state_parts = { pair('availability', jstr(state.availability)) }
+        if state.reason ~= nil then
+            state_parts[#state_parts + 1] = pair('reason', jstr(state.reason))
         end
-        local it = inv:GetEquippedItem(slot)
+        parts[#parts + 1] = pair(k, obj(state_parts))
+    end
+    return obj(parts)
+end
+
+local function null_vital()
+    return obj({
+        pair('current', 'null'),
+        pair('max', 'null'),
+        pair('percent', 'null'),
+    })
+end
+
+local function vital_json(fields, name, comp, cur_key, max_key)
+    if type(comp) ~= 'table' then
+        field_state(fields, name, 'unavailable', 'COMPONENT_NOT_FOUND')
+        return null_vital(), nil, nil
+    end
+    local cur = safe(function()
+        local v = comp[cur_key]
+        if type(v) == 'number' then
+            return v
+        end
+    end, nil)
+    local max = safe(function()
+        local v = comp[max_key]
+        if type(v) == 'number' then
+            return v
+        end
+    end, nil)
+    if cur == nil or max == nil then
+        field_state(fields, name, 'unavailable', 'FIELD_UNAVAILABLE')
+        return null_vital(), nil, nil
+    end
+    local percent = nil
+    if max > 0 then
+        percent = math.floor(cur / max * 100 + 0.5)
+        field_state(fields, name, 'known', nil)
+    else
+        field_state(fields, name, 'value_only', 'MAX_UNAVAILABLE')
+    end
+    return obj({
+        pair('current', jnum(cur)),
+        pair('max', jnum(max)),
+        pair('percent', jnum(percent)),
+    }), cur, max
+end
+
+local function numeric_field(comp, reader)
+    if type(comp) ~= 'table' then
+        return nil, 'COMPONENT_NOT_FOUND'
+    end
+    local ok, v = pcall(reader)
+    if ok and type(v) == 'number' and v == v and v ~= math.huge and v ~= -math.huge then
+        return v, nil
+    end
+    return nil, 'FIELD_UNAVAILABLE'
+end
+
+local function equip(p, slot, comp)
+    if type(comp) ~= 'table' then
+        return ''
+    end
+    return safe(function()
+        local it = comp:GetEquippedItem(slot)
         if it and it.prefab then
             return tostring(it.prefab)
         end
@@ -129,16 +203,15 @@ local function payload()
             name = ku
         end
         local prefab = safe(function() return p.prefab end, '')
+        local fields = {}
 
-        local h = p.components and p.components.health
-        local hc = h and safe(function() return h.currenthealth end, 0) or 0
-        local hm = h and safe(function() return h.maxhealth end, 0) or 0
-        local hu = p.components and p.components.hunger
-        local uc = hu and safe(function() return hu.current end, 0) or 0
-        local um = hu and safe(function() return hu.max end, 0) or 0
-        local sa = p.components and p.components.sanity
-        local sc = sa and safe(function() return sa.current end, 0) or 0
-        local sm = sa and safe(function() return sa.max end, 0) or 0
+        local h = component(p, 'health')
+        local health_json, hc, hm = vital_json(fields, 'health', h, 'currenthealth', 'maxhealth')
+        local hu = component(p, 'hunger')
+        local hunger_json, uc, um = vital_json(fields, 'hunger', hu, 'current', 'max')
+        local sa = component(p, 'sanity')
+        local sanity_json, sc, sm = vital_json(fields, 'sanity', sa, 'current', 'max')
+        local _ = hm
 
         local day = worldDay
         local pd = safe(function()
@@ -148,78 +221,109 @@ local function payload()
             day = pd
         end
 
-        local temp = safe(function() return p.components.temperature.current end, 0)
-        local moist = safe(function() return p.components.moisture:GetMoisture() end, 0)
+        local temp = nil
+        local temp_comp = component(p, 'temperature')
+        local temp_value, temp_reason = numeric_field(temp_comp, function()
+            return temp_comp.current
+        end)
+        if temp_reason == nil then
+            temp = temp_value
+            field_state(fields, 'temperature', 'known', nil)
+        else
+            field_state(fields, 'temperature', 'unavailable', temp_reason)
+        end
+
+        local moisture = nil
+        local moisture_comp = component(p, 'moisture')
+        local moisture_value, moisture_reason = numeric_field(moisture_comp, function()
+            return moisture_comp:GetMoisture()
+        end)
+        if moisture_reason == nil then
+            moisture = moisture_value
+            field_state(fields, 'moisture', 'known', nil)
+        else
+            field_state(fields, 'moisture', 'unavailable', moisture_reason)
+        end
+
         local ghost = safe(function() return p:HasTag('playerghost') end, false)
-        local invinc = h and safe(function() return h.invincible == true end, false) or false
+        local invinc = type(h) == 'table' and safe(function() return h.invincible == true end, false) or false
 
         local x, z = 0, 0
         local pos = safe(function()
             local a, _, c = p.Transform:GetWorldPosition()
-            return { a, c }
+            if type(a) == 'number' and type(c) == 'number' then
+                return { a, c }
+            end
+            return nil
         end, nil)
         if pos then
             x = pos[1] or 0
             z = pos[2] or 0
+            field_state(fields, 'position', 'known', nil)
+        else
+            field_state(fields, 'position', 'unavailable', 'TRANSFORM_UNAVAILABLE')
         end
 
+        local inv = component(p, 'inventory')
         local items = 0
         local bp = 0
-        safe(function()
-            local inv = p.components.inventory
-            if not inv then
-                return
-            end
-            if inv.itemslots then
-                for i = 1, #inv.itemslots do
-                    if inv.itemslots[i] then
-                        items = items + 1
-                    end
-                end
-            end
-            local body = inv:GetEquippedItem(SLOT_BODY)
-            if body and body.components and body.components.container then
-                local c = body.components.container
-                if c.slots then
-                    for i = 1, #c.slots do
-                        if c.slots[i] then
-                            bp = bp + 1
+        if type(inv) == 'table' then
+            field_state(fields, 'inventory', 'known', nil)
+            field_state(fields, 'equipment', 'known', nil)
+            safe(function()
+                if inv.itemslots then
+                    for i = 1, #inv.itemslots do
+                        if inv.itemslots[i] then
+                            items = items + 1
                         end
                     end
                 end
-            end
-        end)
+                local body = inv:GetEquippedItem(SLOT_BODY)
+                if body and body.components and body.components.container then
+                    local c = body.components.container
+                    if c.slots then
+                        for i = 1, #c.slots do
+                            if c.slots[i] then
+                                bp = bp + 1
+                            end
+                        end
+                    end
+                end
+            end)
+        else
+            field_state(fields, 'inventory', 'unavailable', 'COMPONENT_NOT_FOUND')
+            field_state(fields, 'equipment', 'unavailable', 'COMPONENT_NOT_FOUND')
+        end
 
-        local hand = equip(p, SLOT_HANDS)
-        local head = equip(p, SLOT_HEAD)
-        local body = equip(p, SLOT_BODY)
+        local hand = equip(p, SLOT_HANDS, inv)
+        local head = equip(p, SLOT_HEAD, inv)
+        local body = equip(p, SLOT_BODY, inv)
         local sid = steam[name] or ''
 
-        local fields = {
+        local gameplay_state = 'unknown'
+        if ghost then
+            gameplay_state = 'ghost'
+        elseif hc ~= nil and hc <= 0 then
+            gameplay_state = 'dead'
+        elseif hc ~= nil then
+            gameplay_state = 'active'
+        end
+
+        local player_fields = {
             pair('kuId', jstr(ku)),
             pair('steamId', jstr(sid)),
             pair('name', jstr(name)),
             pair('prefab', jstr(prefab)),
             pair('day', jnum(day, 1)),
-            pair('health', obj({
-                pair('current', jnum(hc, 0)),
-                pair('max', jnum(hm, 0)),
-                pair('percent', jnum(pct(hc, hm), 0)),
-            })),
-            pair('hunger', obj({
-                pair('current', jnum(uc, 0)),
-                pair('max', jnum(um, 0)),
-                pair('percent', jnum(pct(uc, um), 0)),
-            })),
-            pair('sanity', obj({
-                pair('current', jnum(sc, 0)),
-                pair('max', jnum(sm, 0)),
-                pair('percent', jnum(pct(sc, sm), 0)),
-            })),
-            pair('temperature', jnum(temp, 0)),
-            pair('moisture', jnum(moist, 0)),
+            pair('health', health_json),
+            pair('hunger', hunger_json),
+            pair('sanity', sanity_json),
+            pair('temperature', jnum(temp)),
+            pair('moisture', jnum(moisture)),
             pair('isGhost', jbool(ghost)),
             pair('isInvincible', jbool(invinc)),
+            pair('gameplayState', jstr(gameplay_state)),
+            pair('fields', fields_json(fields)),
             pair('position', obj({
                 pair('x', jnum(x, 0)),
                 pair('z', jnum(z, 0)),
@@ -236,7 +340,7 @@ local function payload()
             pair('roles', '[]'),
             pair('sessionStartedAt', 'null'),
         }
-        players[#players + 1] = obj(fields)
+        players[#players + 1] = obj(player_fields)
     end
 
     local world = obj({

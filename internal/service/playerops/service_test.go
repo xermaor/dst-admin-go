@@ -243,11 +243,11 @@ func testSnapshot(kuID string, healthRatio float64) playerstate.PlayerSnapshot {
 		Prefab:      "wilson",
 		WorldUUID:   "Master",
 		Day:         1,
-		Health:      playerstate.Vital{Current: max * healthRatio, Max: max, Percent: healthRatio * 100},
-		Hunger:      playerstate.Vital{Current: 150, Max: 150, Percent: 100},
-		Sanity:      playerstate.Vital{Current: 200, Max: 200, Percent: 100},
-		Temperature: 25,
-		Moisture:    0,
+		Health:      playerstate.Vital{Current: new(max * healthRatio), Max: new(max), Percent: new(healthRatio * 100)},
+		Hunger:      playerstate.Vital{Current: new(float64(150)), Max: new(float64(150)), Percent: new(float64(100))},
+		Sanity:      playerstate.Vital{Current: new(float64(200)), Max: new(float64(200)), Percent: new(float64(100))},
+		Temperature: new(float64(25)),
+		Moisture:    new(float64(0)),
 		Position:    playerstate.Position{X: 0, Z: 0},
 		Roles:       []string{},
 	}
@@ -325,7 +325,9 @@ func TestCatalogMetadata(t *testing.T) {
 	requiredEnabled := []string{
 		"set_health", "set_hunger", "set_sanity", "set_temperature", "restore_vitals", "set_godmode",
 		"kill", "respawn", "despawn", "kick", "teleport_to_player", "goto_poi",
-		"give_item", "give_items", "drop_all", "reset_skill_tree",
+		"give_item", "give_items", "drop_all", "grant_skill_xp", "reset_skill_tree", "repair_skill_sync",
+		"set_wanda_age", "restore_woodie_human", "set_wurt_form", "set_player_hunger_rate",
+		"give_character_supplies", "set_character_power",
 		"admin_add", "admin_remove", "whitelist_add", "whitelist_remove", "ban", "unban",
 	}
 	for _, id := range requiredEnabled {
@@ -689,7 +691,17 @@ func TestTemplatesEscapingAndSemantics(t *testing.T) {
 			{"give_item", map[string]any{"prefab": "twigs", "amount": 3}, []string{`c_give("twigs", 3)`}},
 			{"give_items", map[string]any{"items": []GiveItem{{Prefab: "twigs", Amount: 2}, {Prefab: "log", Amount: 5}}}, []string{`c_give("twigs", 2)`, `c_give("log", 5)`}},
 			{"drop_all", nil, []string{"DropEverything()"}},
-			{"reset_skill_tree", nil, []string{`require("debugcommands") d_resetskilltree()`}},
+			{"grant_skill_xp", nil, []string{"AddSkillXP(9999999)", `require("prefabs/skilltree_defs")`}},
+			{"reset_skill_tree", nil, []string{"skilltreeupdater", "DeactivateSkill", "IsActivated"}},
+			{"repair_skill_sync", nil, []string{"SendFromSkillTreeBlob"}},
+			{"set_wanda_age", map[string]any{"age": "old"}, []string{"StopDamageOverTime", "WANDA_OLDAGER", "SetPercent(target,false"}},
+			{"restore_woodie_human", nil, []string{"wereness", "SetPercent(0)"}},
+			{"set_wurt_form", map[string]any{"form": "royal"}, []string{"WURT_HEALTH_KINGBONUS", "SetSkinMode"}},
+			{"set_player_hunger_rate", map[string]any{"mode": "set", "multiplier": 0.5}, []string{"SetModifier(src,val", "RemoveModifier(src"}},
+			{"give_character_supplies", map[string]any{"character": "wilson", "prefab": "beardhair", "count": 2}, []string{`p.prefab=="wilson"`, `c_give("beardhair",2)`}},
+			{"set_character_power", map[string]any{"action": "abigail_bond_3"}, []string{`p.prefab=="wendy"`, "SetBondLevel(3)"}},
+			{"set_character_power", map[string]any{"action": "merm_king_crown"}, []string{"ruinshat", "onmermkingcrownadded"}},
+			{"set_character_power", map[string]any{"action": "beard_long"}, []string{`p.prefab=="wilson" or p.prefab=="webber"`, "UpdateBeardInventory"}},
 		}
 		for _, tc := range cases {
 			cmd, err := BuildCommand(tc.action, "KU_1", tc.params, "req123")
@@ -719,6 +731,10 @@ func TestTemplatesEscapingAndSemantics(t *testing.T) {
 			{"set_health", "KU_1", map[string]any{"value": math.Inf(1)}},
 			{"give_item", "KU_1", map[string]any{"prefab": `twigs"); os.execute("x`}},
 			{"give_item", "KU_1", map[string]any{"prefab": "twigs", "amount": 101}},
+			{"give_character_supplies", "KU_1", map[string]any{"character": "wilson", "prefab": "beardhair", "count": 1.5}},
+			{"give_character_supplies", "KU_1", map[string]any{"character": "wilson", "prefab": "merm"}},
+			{"set_character_power", "KU_1", map[string]any{"action": "not_allowed"}},
+			{"set_player_hunger_rate", "KU_1", map[string]any{"mode": "set", "multiplier": 9}},
 			{"goto_poi", "KU_1", map[string]any{"poi": `pigking"); os.execute("x`}},
 			{"teleport_to_player", "KU_1", map[string]any{"targetKuId": `KU_2"); os.execute("x`}},
 			{"teleport_to_player", "KU_1", map[string]any{"targetKuId": "KU_1"}},

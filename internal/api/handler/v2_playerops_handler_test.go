@@ -82,10 +82,10 @@ func opsSnapshot(kuID string, ratio float64) playerstate.PlayerSnapshot {
 		Name:        "Name-" + kuID,
 		Prefab:      "wilson",
 		WorldUUID:   "Master",
-		Health:      playerstate.Vital{Current: 150 * ratio, Max: 150, Percent: ratio * 100},
-		Hunger:      playerstate.Vital{Current: 150, Max: 150, Percent: 100},
-		Sanity:      playerstate.Vital{Current: 200, Max: 200, Percent: 100},
-		Temperature: 25,
+		Health:      playerstate.Vital{Current: new(150 * ratio), Max: new(float64(150)), Percent: new(ratio * 100)},
+		Hunger:      playerstate.Vital{Current: new(float64(150)), Max: new(float64(150)), Percent: new(float64(100))},
+		Sanity:      playerstate.Vital{Current: new(float64(200)), Max: new(float64(200)), Percent: new(float64(100))},
+		Temperature: new(float64(25)),
 		Roles:       []string{},
 	}
 }

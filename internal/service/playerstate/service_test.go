@@ -304,7 +304,7 @@ func TestSnapshotWorldSuccessCacheAndRoles(t *testing.T) {
 		SteamID: "7656",
 		Name:    "Alice",
 		Prefab:  "wilson",
-		Health:  Vital{Current: 150, Max: 150, Percent: 100},
+		Health:  Vital{Current: new(float64(150)), Max: new(float64(150)), Percent: new(float64(100))},
 	})
 	proc.hook = func(cluster, level, command string) error {
 		rid := requestIDFromCommand(t, command)
@@ -773,6 +773,12 @@ func TestSnapshotScriptExecutesWithGopherLua(t *testing.T) {
 	L.SetField(player, "userid", lua.LString("KU_esc"))
 	L.SetField(player, "name", lua.LString("A \"quoted\"\nname\t\x01"))
 	L.SetField(player, "prefab", lua.LString("wilson"))
+	components := L.NewTable()
+	health := L.NewTable()
+	L.SetField(health, "currenthealth", lua.LNumber(75))
+	L.SetField(health, "maxhealth", lua.LNumber(100))
+	L.SetField(components, "health", health)
+	L.SetField(player, "components", components)
 	all := L.NewTable()
 	L.RawSetInt(all, 1, player)
 	L.SetGlobal("AllPlayers", all)
@@ -801,5 +807,81 @@ func TestSnapshotScriptExecutesWithGopherLua(t *testing.T) {
 	}
 	if payload.Players[0].KuID != "KU_esc" || payload.Players[0].Name != "A \"quoted\"\nname\t\x01" {
 		t.Fatalf("escaped player = %+v", payload.Players[0])
+	}
+	if payload.Players[0].GameplayState != "active" || payload.Players[0].Fields["health"].Availability != "known" {
+		t.Fatalf("gameplay metadata = %+v", payload.Players[0])
+	}
+	if payload.Players[0].Health.Current == nil || *payload.Players[0].Health.Current != 75 ||
+		payload.Players[0].Fields["hunger"].Availability != "unavailable" ||
+		payload.Players[0].Fields["hunger"].Reason != "COMPONENT_NOT_FOUND" {
+		t.Fatalf("field states = %+v", payload.Players[0])
+	}
+}
+
+func TestInventoryScriptExecutesWithGopherLua(t *testing.T) {
+	L := lua.NewState()
+	defer L.Close()
+	player := L.NewTable()
+	L.SetField(player, "userid", lua.LString("KU_test"))
+	L.SetField(player, "prefab", lua.LString("wilson"))
+	components := L.NewTable()
+	inventory := L.NewTable()
+	L.SetField(components, "inventory", inventory)
+	L.SetField(player, "components", components)
+	itemSlots := L.NewTable()
+	logItem := L.NewTable()
+	L.SetField(logItem, "prefab", lua.LString("log"))
+	logComponents := L.NewTable()
+	stackable := L.NewTable()
+	L.SetField(stackable, "stacksize", lua.LNumber(3))
+	L.SetField(logComponents, "stackable", stackable)
+	L.SetField(logItem, "components", logComponents)
+	L.RawSetInt(itemSlots, 1, logItem)
+	L.SetField(inventory, "itemslots", itemSlots)
+	L.SetField(inventory, "equipslots", L.NewTable())
+	active := L.NewTable()
+	L.SetField(active, "prefab", lua.LString("torch"))
+	L.SetField(inventory, "activeitem", active)
+	L.SetField(inventory, "maxslots", lua.LNumber(15))
+	all := L.NewTable()
+	L.RawSetInt(all, 1, player)
+	L.SetGlobal("AllPlayers", all)
+	L.SetGlobal("STRINGS", L.NewTable())
+
+	var output string
+	L.SetGlobal("print", L.NewFunction(func(state *lua.LState) int {
+		if state.GetTop() > 0 {
+			output = state.Get(1).String()
+		}
+		return 0
+	}))
+	cmd := buildInventoryCommand("aabbccdd", "KU_test")
+	if strings.ContainsAny(cmd, "\r\n") {
+		t.Fatalf("inventory command contains newline")
+	}
+	if err := L.DoString(cmd); err != nil {
+		t.Fatalf("lua execution: %v", err)
+	}
+	prefix := "@@DSTADMIN@@aabbccdd@@"
+	if !strings.HasPrefix(output, prefix) || !strings.HasSuffix(output, "@@END@@") {
+		t.Fatalf("marker output = %q", output)
+	}
+	raw := strings.TrimSuffix(strings.TrimPrefix(output, prefix), "@@END@@")
+	payload, err := parseLiveInventoryPayload([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse lua payload %q: %v", raw, err)
+	}
+	if payload.SchemaVersion != 1 || payload.Status != "complete" || payload.PlayerID != "KU_test" {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if len(payload.Inventory) != 1 || payload.Inventory[0].Prefab != "log" ||
+		payload.Inventory[0].Count == nil || *payload.Inventory[0].Count != 3 {
+		t.Fatalf("inventory = %+v", payload.Inventory)
+	}
+	if payload.ActiveItem == nil || payload.ActiveItem.Prefab != "torch" {
+		t.Fatalf("active item = %+v", payload.ActiveItem)
+	}
+	if payload.SlotCount == nil || *payload.SlotCount != 15 || payload.Empty {
+		t.Fatalf("slots/empty = %+v / %v", payload.SlotCount, payload.Empty)
 	}
 }

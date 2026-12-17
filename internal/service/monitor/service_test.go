@@ -230,9 +230,9 @@ func TestWorldHistoryCapAndSnapshotStructure(t *testing.T) {
 		WorldUUID: "Master",
 		Players: []playerstate.PlayerSnapshot{{
 			KuID: "KU_a", Name: "Alice",
-			Health: playerstate.Vital{Current: 90, Max: 100, Percent: 90},
-			Hunger: playerstate.Vital{Current: 90, Max: 100, Percent: 90},
-			Sanity: playerstate.Vital{Current: 90, Max: 100, Percent: 90},
+			Health: playerstate.Vital{Current: new(float64(90)), Max: new(float64(100)), Percent: new(float64(90))},
+			Hunger: playerstate.Vital{Current: new(float64(90)), Max: new(float64(100)), Percent: new(float64(90))},
+			Sanity: playerstate.Vital{Current: new(float64(90)), Max: new(float64(100)), Percent: new(float64(90))},
 		}},
 	}}, clock.Now())
 

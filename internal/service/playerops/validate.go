@@ -218,7 +218,7 @@ func ValidateRequest(req OperationRequest) (ActionMeta, map[string]any, error) {
 			if p.Max != nil && v > *p.Max {
 				return ActionMeta{}, nil, invalidParams("参数大于最大值: "+p.Name, map[string]any{"param": p.Name, "max": *p.Max})
 			}
-			if (meta.ID == "give_item" && p.Name == "amount") && math.Trunc(v) != v {
+			if ((meta.ID == "give_item" && p.Name == "amount") || (meta.ID == "give_character_supplies" && p.Name == "count")) && math.Trunc(v) != v {
 				return ActionMeta{}, nil, invalidParams("参数必须是整数: "+p.Name, map[string]any{"param": p.Name, "type": "integer"})
 			}
 			normalized[p.Name] = v
@@ -263,6 +263,14 @@ func ValidateRequest(req OperationRequest) (ActionMeta, map[string]any, error) {
 			normalized[p.Name] = items
 		default:
 			return ActionMeta{}, nil, invalidParams("不支持的参数类型: "+p.Type, map[string]any{"param": p.Name})
+		}
+	}
+
+	if meta.ID == "give_character_supplies" {
+		character, _ := normalized["character"].(string)
+		prefab, _ := normalized["prefab"].(string)
+		if !isCharacterSupplyAllowed(character, prefab) {
+			return ActionMeta{}, nil, invalidParams("该用品不属于所选角色", map[string]any{"param": "prefab", "character": character})
 		}
 	}
 

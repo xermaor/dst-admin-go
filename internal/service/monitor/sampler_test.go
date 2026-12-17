@@ -89,9 +89,9 @@ func TestApplyPlayerSnapshotThresholdsAndCooldown(t *testing.T) {
 	low := playerstate.PlayerSnapshot{
 		KuID:   "KU_a",
 		Name:   "Alice",
-		Health: playerstate.Vital{Current: 24, Max: 100, Percent: 24},
-		Hunger: playerstate.Vital{Current: 14, Max: 100, Percent: 14},
-		Sanity: playerstate.Vital{Current: 14, Max: 100, Percent: 14},
+		Health: playerstate.Vital{Current: new(float64(24)), Max: new(float64(100)), Percent: new(float64(24))},
+		Hunger: playerstate.Vital{Current: new(float64(14)), Max: new(float64(100)), Percent: new(float64(14))},
+		Sanity: playerstate.Vital{Current: new(float64(14)), Max: new(float64(100)), Percent: new(float64(14))},
 	}
 	svc.applyPlayerSnapshots([]playerstate.WorldSnapshot{{
 		WorldUUID: "Master",
@@ -143,15 +143,15 @@ func TestApplyPlayerSnapshotThresholdsAndCooldown(t *testing.T) {
 			{
 				KuID:   "KU_b",
 				Name:   "Boundary",
-				Health: playerstate.Vital{Current: 25, Max: 100, Percent: 25},
-				Hunger: playerstate.Vital{Current: 15, Max: 100, Percent: 15},
-				Sanity: playerstate.Vital{Current: 15, Max: 100, Percent: 15},
+				Health: playerstate.Vital{Current: new(float64(25)), Max: new(float64(100)), Percent: new(float64(25))},
+				Hunger: playerstate.Vital{Current: new(float64(15)), Max: new(float64(100)), Percent: new(float64(15))},
+				Sanity: playerstate.Vital{Current: new(float64(15)), Max: new(float64(100)), Percent: new(float64(15))},
 			},
 			{
 				KuID: "KU_ghost", Name: "Ghost", IsGhost: true,
-				Health: playerstate.Vital{Current: 0, Max: 100, Percent: 0},
-				Hunger: playerstate.Vital{Current: 0, Max: 100, Percent: 0},
-				Sanity: playerstate.Vital{Current: 0, Max: 100, Percent: 0},
+				Health: playerstate.Vital{Current: new(float64(0)), Max: new(float64(100)), Percent: new(float64(0))},
+				Hunger: playerstate.Vital{Current: new(float64(0)), Max: new(float64(100)), Percent: new(float64(0))},
+				Sanity: playerstate.Vital{Current: new(float64(0)), Max: new(float64(100)), Percent: new(float64(0))},
 			},
 		},
 	}}, clock.Now())

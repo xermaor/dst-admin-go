@@ -541,6 +541,24 @@ func successMessage(action string, params map[string]any) string {
 		return "已给予物品"
 	case "drop_all":
 		return "已丢弃全部物品"
+	case "grant_skill_xp":
+		return "已授予角色技能经验"
+	case "reset_skill_tree":
+		return "已重置角色技能树"
+	case "repair_skill_sync":
+		return "已重新同步角色技能数据"
+	case "set_wanda_age":
+		return "已调整旺达年龄"
+	case "restore_woodie_human":
+		return "已尝试恢复伍迪人形"
+	case "set_wurt_form":
+		return "已切换沃特形态"
+	case "set_player_hunger_rate":
+		return "已调整饥饿消耗倍率"
+	case "give_character_supplies":
+		return "已发放角色用品"
+	case "set_character_power":
+		return "已设置角色专属能力"
 	}
 	return "操作已确认"
 }
@@ -597,10 +615,13 @@ func findSnapshotPlayer(ws playerstate.WorldSnapshot, kuID string) *playerstate.
 }
 
 func vitalRatio(v playerstate.Vital) float64 {
-	if v.Max > 0 {
-		return v.Current / v.Max
+	if v.Max != nil && *v.Max > 0 && v.Current != nil {
+		return *v.Current / *v.Max
 	}
-	return v.Percent / 100
+	if v.Percent != nil {
+		return *v.Percent / 100
+	}
+	return -1
 }
 
 func totalItems(s playerstate.PlayerSnapshot) int {
@@ -626,18 +647,20 @@ func verifyPredicate(action string, params map[string]any, before, after *player
 		return ok && math.Abs(vitalRatio(after.Sanity)-value) <= 0.02
 	case "set_temperature":
 		value, ok := paramNumber(params, "value")
-		return ok && math.Abs(after.Temperature-value) <= 1.5
+		return ok && after.Temperature != nil && math.Abs(*after.Temperature-value) <= 1.5
 	case "restore_vitals":
 		return vitalRatio(after.Health) >= 0.98 &&
 			vitalRatio(after.Hunger) >= 0.98 &&
 			vitalRatio(after.Sanity) >= 0.98 &&
-			math.Abs(after.Temperature-25) <= 1.5 &&
-			after.Moisture <= 0.5
+			after.Temperature != nil && math.Abs(*after.Temperature-25) <= 1.5 &&
+			after.Moisture != nil && *after.Moisture <= 0.5
 	case "set_godmode":
 		enabled, ok := paramBool(params, "enabled")
 		return ok && after.IsInvincible == enabled
 	case "kill":
-		return after.IsGhost || after.Health.Current <= 0 || after.Health.Percent <= 0
+		return after.IsGhost ||
+			(after.Health.Current != nil && *after.Health.Current <= 0) ||
+			(after.Health.Percent != nil && *after.Health.Percent <= 0)
 	case "respawn":
 		return !after.IsGhost
 	case "teleport_to_player", "goto_poi":

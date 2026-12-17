@@ -192,7 +192,16 @@ func (h *V2PlayersHandler) Inventory(c *gin.Context) {
 	if !h.available(c) {
 		return
 	}
-	data, err := h.svc.InventoryWithWorld(c.Request.Context(), c.Param("kuId"), c.Query("world"), c.Query("session"))
+	refresh := false
+	if raw := strings.TrimSpace(c.Query("refresh")); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			response.Fail(c, apperrors.BadRequest(apperrors.ERR_INVALID_REQUEST, "无效的 refresh 参数"))
+			return
+		}
+		refresh = value
+	}
+	data, err := h.svc.InventoryQuery(c.Request.Context(), c.Param("kuId"), c.Query("world"), c.Query("session"), c.Query("source"), c.Query("sourceId"), refresh)
 	if err != nil {
 		playersFail(c, err)
 		return

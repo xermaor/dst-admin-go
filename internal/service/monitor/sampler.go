@@ -525,30 +525,30 @@ func (s *Service) applyPlayerSnapshots(results []playerstate.WorldSnapshot, ts t
 				name = p.KuID
 			}
 			target := AlertTarget{KuID: p.KuID, WorldUUID: ps.WorldUUID}
-			if p.Health.Max > 0 && p.Health.Percent < 25 {
+			if p.Health.Max != nil && *p.Health.Max > 0 && p.Health.Percent != nil && *p.Health.Percent < 25 {
 				alerts = append(alerts, Alert{
 					Rule:     "low_health",
 					Severity: "warning",
 					Target:   target,
-					Message:  fmt.Sprintf("%s 生命值过低 (%.0f%%)", name, p.Health.Percent),
+					Message:  fmt.Sprintf("%s 生命值过低 (%.0f%%)", name, *p.Health.Percent),
 					Ts:       ts,
 				})
 			}
-			if p.Hunger.Max > 0 && p.Hunger.Percent < 15 {
+			if p.Hunger.Max != nil && *p.Hunger.Max > 0 && p.Hunger.Percent != nil && *p.Hunger.Percent < 15 {
 				alerts = append(alerts, Alert{
 					Rule:     "low_hunger",
 					Severity: "warning",
 					Target:   target,
-					Message:  fmt.Sprintf("%s 饥饿值过低 (%.0f%%)", name, p.Hunger.Percent),
+					Message:  fmt.Sprintf("%s 饥饿值过低 (%.0f%%)", name, *p.Hunger.Percent),
 					Ts:       ts,
 				})
 			}
-			if p.Sanity.Max > 0 && p.Sanity.Percent < 15 {
+			if p.Sanity.Max != nil && *p.Sanity.Max > 0 && p.Sanity.Percent != nil && *p.Sanity.Percent < 15 {
 				alerts = append(alerts, Alert{
 					Rule:     "low_sanity",
 					Severity: "warning",
 					Target:   target,
-					Message:  fmt.Sprintf("%s 理智值过低 (%.0f%%)", name, p.Sanity.Percent),
+					Message:  fmt.Sprintf("%s 理智值过低 (%.0f%%)", name, *p.Sanity.Percent),
 					Ts:       ts,
 				})
 			}

@@ -1,6 +1,7 @@
 package playerinventory
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,17 +57,47 @@ func TestReadSaveInventory(t *testing.T) {
 			pack = &result.Inventory[i]
 		}
 	}
-	if logItem == nil || logItem.Count != 3 {
+	if logItem == nil || logItem.Count == nil || *logItem.Count != 3 {
 		t.Fatalf("log item = %+v", logItem)
 	}
-	if pack == nil || pack.Name != "My Pack" || len(pack.Contents) != 1 || pack.Contents[0].Prefab != "flint" {
+	if pack == nil || pack.Name != "My Pack" || pack.ContainerKind != "container" ||
+		len(pack.Contents) != 1 || pack.Contents[0].Prefab != "flint" ||
+		pack.Contents[0].NodeID != "inventory/2/container/1" {
 		t.Fatalf("pack item = %+v", pack)
 	}
 	if result.ActiveItem == nil || result.ActiveItem.Prefab != "torch" {
 		t.Fatalf("active item = %+v", result.ActiveItem)
 	}
-	if result.ActiveItem.Metrics["fuel"] != float64(10) {
+	if metric, ok := result.ActiveItem.Metrics["fuel"]; !ok || metric.Value == nil || *metric.Value != float64(10) || metric.Availability != AvailabilityValueOnly {
 		t.Fatalf("metrics = %+v", result.ActiveItem.Metrics)
+	}
+}
+
+func TestReadSaveAmbiguousSourceSelection(t *testing.T) {
+	levelPath := t.TempDir()
+	sessionDir := filepath.Join(levelPath, "save", "session", "0123456789ABCDEF")
+	script := `return {prefab="wilson",data={inventory={equip={},items={}}}}`
+	for _, dir := range []string{"KU_12345678_", "KU_12345678"} {
+		full := filepath.Join(sessionDir, dir)
+		if err := os.MkdirAll(full, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(full, "0000000001"), []byte(script), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := NewService(nil)
+	_, err := svc.ReadSave(levelPath, "Master", "KU_12345678", "")
+	ambiguous, ok := err.(*AmbiguousSourceError)
+	if !ok || len(ambiguous.Candidates) != 2 {
+		t.Fatalf("err = %v, candidates = %+v", err, ambiguous)
+	}
+	result, err := svc.ReadSaveWithOptions(levelPath, "Master", "KU_12345678", SaveOptions{SourceID: ambiguous.Candidates[0].SourceID})
+	if err != nil || result.SourceID != ambiguous.Candidates[0].SourceID || !result.Empty {
+		t.Fatalf("selected result = %+v, err = %v", result, err)
+	}
+	if _, err := svc.ReadSaveWithOptions(levelPath, "Master", "KU_12345678", SaveOptions{SourceID: "missing"}); !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("missing source err = %v", err)
 	}
 }
 
