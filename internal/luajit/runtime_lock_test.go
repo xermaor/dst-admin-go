@@ -9,6 +9,7 @@ import (
 
 	platformconfig "dst-admin-go/internal/platform/config"
 	apperrors "dst-admin-go/internal/platform/errors"
+	"dst-admin-go/internal/platform/locks"
 	"dst-admin-go/internal/service/dstConfig"
 )
 
@@ -88,4 +89,41 @@ func TestAcquireInstallLockConflictAndRelease(t *testing.T) {
 		t.Fatal("expected unlock function after reacquire")
 	}
 	reacquired()
+}
+
+func TestAcquireInstallLockAllowsSharedLauncherAndBlocksExclusiveInstaller(t *testing.T) {
+	root := createFakeInstallRoot(t)
+	dstCfg := runtimeLockTestConfig{cfg: dstConfig.DstConfig{Force_install_dir: root}}
+	lockPath := filepath.Join(root, lockFileName)
+
+	unlock, err := AcquireInstallLock(context.Background(), &platformconfig.Config{}, dstCfg)
+	if err != nil {
+		t.Fatalf("AcquireInstallLock failed: %v", err)
+	}
+	defer unlock()
+
+	launcherCtx, cancelLauncher := context.WithTimeout(context.Background(), time.Second)
+	defer cancelLauncher()
+	launcherLock, err := locks.AcquireSharedFileLock(launcherCtx, lockPath)
+	if err != nil {
+		t.Fatalf("launcher shared lock should coexist with world action lock: %v", err)
+	}
+	_ = launcherLock.Release()
+
+	installerCtx, cancelInstaller := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelInstaller()
+	installerLock, err := locks.AcquireFileLock(installerCtx, lockPath)
+	if err == nil {
+		_ = installerLock.Release()
+		t.Fatal("exclusive installer lock acquired while world action shared lock is held")
+	}
+
+	unlock()
+	afterCtx, cancelAfter := context.WithTimeout(context.Background(), time.Second)
+	defer cancelAfter()
+	installerLock, err = locks.AcquireFileLock(afterCtx, lockPath)
+	if err != nil {
+		t.Fatalf("exclusive installer lock failed after action unlock: %v", err)
+	}
+	_ = installerLock.Release()
 }

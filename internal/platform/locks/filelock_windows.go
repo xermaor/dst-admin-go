@@ -60,7 +60,7 @@ func unlockFileEx(h syscall.Handle, ol *syscall.Overlapped) error {
 	return nil
 }
 
-// FileLock is an exclusive lock on a file.
+// FileLock is a lock on a file.
 type FileLock struct {
 	mu       sync.Mutex
 	f        *os.File
@@ -69,9 +69,19 @@ type FileLock struct {
 	released bool
 }
 
-// AcquireFileLock opens (creating parents and file 0600) and locks path,
-// retrying every 50ms until it succeeds or ctx is done.
+// AcquireFileLock opens (creating parents and file 0600) and acquires an
+// exclusive lock on path, retrying every 50ms until it succeeds or ctx is done.
 func AcquireFileLock(ctx context.Context, path string) (*FileLock, error) {
+	return acquireFileLock(ctx, path, true)
+}
+
+// AcquireSharedFileLock acquires a shared lock on path. Shared locks are
+// compatible with other shared locks but block exclusive locks.
+func AcquireSharedFileLock(ctx context.Context, path string) (*FileLock, error) {
+	return acquireFileLock(ctx, path, false)
+}
+
+func acquireFileLock(ctx context.Context, path string, exclusive bool) (*FileLock, error) {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -84,7 +94,10 @@ func AcquireFileLock(ctx context.Context, path string) (*FileLock, error) {
 	}
 	ol := syscall.Overlapped{}
 	h := syscall.Handle(f.Fd())
-	flags := uint32(lockfileExclusiveLock | lockfileFailImmediately)
+	flags := uint32(lockfileFailImmediately)
+	if exclusive {
+		flags |= lockfileExclusiveLock
+	}
 	for {
 		err = lockFileEx(h, flags, &ol)
 		if err == nil {

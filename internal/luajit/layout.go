@@ -19,6 +19,7 @@ const (
 	dstServerBinary    = launcher.BinaryName
 	launcherPrefixText = launcher.Prefix
 	lockFileName       = launcher.LockName
+	opsLockFileName    = ".dst-admin-luajit.ops.lock"
 	transactionDirName = launcher.TransactionDirName
 )
 

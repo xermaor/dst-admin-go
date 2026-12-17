@@ -14,7 +14,7 @@ import (
 
 const fileLockRetryInterval = 50 * time.Millisecond
 
-// FileLock is an exclusive advisory lock on a file.
+// FileLock is an advisory lock on a file.
 type FileLock struct {
 	mu       sync.Mutex
 	f        *os.File
@@ -22,9 +22,19 @@ type FileLock struct {
 	released bool
 }
 
-// AcquireFileLock opens (creating parents and file 0600) and locks path,
-// retrying every 50ms until it succeeds or ctx is done.
+// AcquireFileLock opens (creating parents and file 0600) and acquires an
+// exclusive lock on path, retrying every 50ms until it succeeds or ctx is done.
 func AcquireFileLock(ctx context.Context, path string) (*FileLock, error) {
+	return acquireFileLock(ctx, path, syscall.LOCK_EX)
+}
+
+// AcquireSharedFileLock acquires a shared lock on path. Shared locks are
+// compatible with other shared locks but block exclusive locks.
+func AcquireSharedFileLock(ctx context.Context, path string) (*FileLock, error) {
+	return acquireFileLock(ctx, path, syscall.LOCK_SH)
+}
+
+func acquireFileLock(ctx context.Context, path string, mode int) (*FileLock, error) {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -36,7 +46,7 @@ func AcquireFileLock(ctx context.Context, path string) (*FileLock, error) {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
 		if err == nil {
 			return &FileLock{f: f, path: path}, nil
 		}
