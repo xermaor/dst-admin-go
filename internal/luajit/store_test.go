@@ -48,11 +48,15 @@ func TestNewStoreCleansStaleEntries(t *testing.T) {
 			t.Fatalf("cache dir mode = %v, want 0700", info.Mode().Perm())
 		}
 	}
-	if len(store.BundledPackages()) != 0 {
-		t.Fatalf("expected empty embedded bundle, got %d", len(store.BundledPackages()))
-	}
-	if len(BundledPackages()) != 0 {
-		t.Fatalf("expected empty package-level bundle")
+	wantBundle := "18db56f41410ee7be86cd03e2e175aa6e95c5c795c0052346961ee42500167a5"
+	for _, bundles := range [][]BundledPackage{BundledPackages(), store.BundledPackages()} {
+		if len(bundles) != 1 {
+			t.Fatalf("expected one embedded bundle, got %d", len(bundles))
+		}
+		rel := bundles[0].Release
+		if rel.ID != wantBundle || rel.Channel != ChannelCompatibility || rel.Revision != "4aed5dc-debian12" {
+			t.Fatalf("unexpected embedded bundle: %+v", rel)
+		}
 	}
 }
 
@@ -219,6 +223,29 @@ func TestStoreEnsureAvailable(t *testing.T) {
 	}
 }
 
+func TestBundledCompatibilityPackageAvailable(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "18db56f41410ee7be86cd03e2e175aa6e95c5c795c0052346961ee42500167a5"
+	zipPath, err := store.EnsureAvailable(id)
+	if err != nil {
+		t.Fatalf("EnsureAvailable embedded compatibility package: %v", err)
+	}
+	info, err := os.Stat(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 53495632 {
+		t.Fatalf("embedded package size = %d, want 53495632", info.Size())
+	}
+	rel, ok := store.Get(id)
+	if !ok || rel.Channel != ChannelCompatibility || rel.Revision != "4aed5dc-debian12" || rel.Version != "3.4.3" {
+		t.Fatalf("unexpected embedded release metadata: %+v ok=%v", rel, ok)
+	}
+}
+
 func TestStoreAvailable(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {
@@ -251,7 +278,8 @@ func TestStoreAvailable(t *testing.T) {
 		ids = append(ids, rel.ID)
 	}
 	embeddedUpstreamID := "ffcd56105b119d152264def40e3236f778ca9b1b86077b19f56f24b8dfd8cb21"
-	want := []string{upstreamNewID, cachedSHA, embeddedUpstreamID, compatNewID, bundledID}
+	embeddedCompatID := "18db56f41410ee7be86cd03e2e175aa6e95c5c795c0052346961ee42500167a5"
+	want := []string{upstreamNewID, cachedSHA, embeddedUpstreamID, compatNewID, bundledID, embeddedCompatID}
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Fatalf("Available order = %v, want %v", ids, want)
 	}
@@ -261,7 +289,7 @@ func TestStoreAvailable(t *testing.T) {
 	if got[0].Version != "3.10.0" || got[0].SourceURL != "https://example.com/a.zip" {
 		t.Fatalf("unexpected extra release: %+v", got[0])
 	}
-	if again := store.AvailableWithBundled(); len(again) != 3 {
+	if again := store.AvailableWithBundled(); len(again) != 4 {
 		t.Fatalf("AvailableWithBundled = %+v", again)
 	}
 }

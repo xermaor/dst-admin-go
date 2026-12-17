@@ -429,10 +429,11 @@ func TestServiceCatalogStatusUnsupportedAndUpload(t *testing.T) {
 	if !strings.Contains(inst.Reason, "测试平台不支持") {
 		t.Fatalf("installation reason = %q", inst.Reason)
 	}
-	if len(catalog.Releases) != 2 || catalog.Releases[0].ID != uploaded.ID {
+	embeddedCompatID := "18db56f41410ee7be86cd03e2e175aa6e95c5c795c0052346961ee42500167a5"
+	if len(catalog.Releases) != 3 || catalog.Releases[0].ID != uploaded.ID || catalog.Releases[2].ID != embeddedCompatID {
 		t.Fatalf("unexpected releases: %+v", catalog.Releases)
 	}
-	if catalog.RecommendedID != uploaded.ID || !catalog.Cached {
+	if catalog.RecommendedID != embeddedCompatID || !catalog.Cached {
 		t.Fatalf("unexpected catalog metadata: %+v", catalog)
 	}
 
