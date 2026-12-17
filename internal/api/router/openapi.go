@@ -1699,6 +1699,27 @@ func buildOpenAPISpec() map[string]any {
 				"region": strProp("区域"),
 			},
 		},
+		"WorkbenchEntry": map[string]any{
+			"type":     "object",
+			"required": []string{"id"},
+			"properties": map[string]any{
+				"id":       strProp("实体 prefab"),
+				"nameZhCN": strProp("中文名称"),
+				"nameEn":   strProp("英文名称"),
+				"type":     strProp("实体分类"),
+				"imageUrl": strProp("图标地址（无图时省略）"),
+			},
+		},
+		"WorkbenchCatalog": map[string]any{
+			"type":     "object",
+			"required": []string{"gameVersion", "entities", "illustrated", "items"},
+			"properties": map[string]any{
+				"gameVersion": strProp("资源包对应的游戏版本"),
+				"entities":    intProp("实体数量"),
+				"illustrated": intProp("有图实体数量"),
+				"items":       map[string]any{"type": "array", "items": refSchema("WorkbenchEntry")},
+			},
+		},
 	}
 
 	initRequest := objectSchema(
@@ -2718,6 +2739,43 @@ func buildOpenAPISpec() map[string]any {
 				},
 				false,
 			),
+		},
+		"/workbench/catalog": map[string]any{
+			"get": operation(
+				"工作台实体目录",
+				"workbench",
+				nil,
+				map[string]any{
+					"200": jsonResponse("实体目录", 200, "success", map[string]any{
+						"gameVersion": "765779",
+						"entities":    1,
+						"illustrated": 1,
+						"items": []any{
+							map[string]any{
+								"id":       "twigs",
+								"nameZhCN": "树枝",
+								"nameEn":   "Twigs",
+								"type":     "item",
+								"imageUrl": "/api/v2/workbench/artwork/twigs",
+							},
+						},
+					}, "WorkbenchCatalog"),
+					"401": errorUnauthorized,
+					"500": errorInternal,
+				},
+				false,
+			),
+		},
+		"/workbench/artwork/{prefab}": map[string]any{
+			"get": operationWithProduces("查看实体图标", "workbench", []any{
+				pathParam("prefab", "string", "实体 prefab"),
+			}, map[string]any{
+				"200": binaryResponse("WebP 实体图标", "image/webp", "WebP image bytes"),
+				"304": map[string]any{"description": "图片未变更"},
+				"401": errorUnauthorized,
+				"404": errorNotFound,
+				"500": errorInternal,
+			}, false, []string{"image/webp"}),
 		},
 		"/players/operations": map[string]any{
 			"get": operation(

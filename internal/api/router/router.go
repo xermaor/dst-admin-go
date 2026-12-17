@@ -34,6 +34,7 @@ import (
 	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/statistics"
 	"dst-admin-go/internal/service/webLink"
+	"dst-admin-go/internal/service/workbench"
 	"dst-admin-go/internal/service/world"
 	"dst-admin-go/internal/worker"
 	"time"
@@ -161,6 +162,7 @@ func Register(engine *gin.Engine, deps Deps) {
 	if deps.PlayerOps != nil {
 		handler.NewV2PlayerOpsHandler(deps.PlayerOps).RegisterProtected(protected)
 	}
+	handler.NewV2WorkbenchHandler(workbench.New()).RegisterProtected(protected)
 	if deps.Monitor != nil {
 		handler.NewV2MonitorHandler(deps.Monitor).RegisterProtected(protected)
 	}
