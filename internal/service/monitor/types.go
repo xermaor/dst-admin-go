@@ -15,21 +15,44 @@ const (
 
 // WorldState is the latest sampled runtime state for one world.
 type WorldState struct {
-	UUID          string    `json:"uuid"`
-	Name          string    `json:"name"`
-	IsMaster      bool      `json:"isMaster"`
-	Running       bool      `json:"running"`
-	PID           int       `json:"pid"`
-	CPUPercent    float64   `json:"cpuPercent"`
-	RSSBytes      int64     `json:"rssBytes"`
-	VSZBytes      int64     `json:"vszBytes"`
-	UptimeSec     int64     `json:"uptimeSec"`
-	PlayersOnline int       `json:"playersOnline"`
-	Day           float64   `json:"day"`
-	Season        string    `json:"season"`
-	Phase         string    `json:"phase"`
-	Error         string    `json:"error"`
-	Ts            time.Time `json:"ts,omitempty"`
+	UUID                  string    `json:"uuid"`
+	Name                  string    `json:"name"`
+	IsMaster              bool      `json:"isMaster"`
+	Running               bool      `json:"running"`
+	PID                   int       `json:"pid"`
+	CPUPercent            float64   `json:"cpuPercent"`
+	RSSBytes              int64     `json:"rssBytes"`
+	VSZBytes              int64     `json:"vszBytes"`
+	UptimeSec             int64     `json:"uptimeSec"`
+	PlayersOnline         int       `json:"playersOnline"`
+	Day                   float64   `json:"day"`
+	DayProgress           float64   `json:"dayProgress"`
+	Phase                 string    `json:"phase"`
+	PhaseProgress         float64   `json:"phaseProgress"`
+	IsCave                bool      `json:"isCave"`
+	Season                string    `json:"season"`
+	ElapsedDaysInSeason   float64   `json:"elapsedDaysInSeason"`
+	RemainingDaysInSeason float64   `json:"remainingDaysInSeason"`
+	SeasonProgress        float64   `json:"seasonProgress"`
+	MoonPhase             string    `json:"moonPhase"`
+	IsWaxingMoon          bool      `json:"isWaxingMoon"`
+	IsFullMoon            bool      `json:"isFullMoon"`
+	IsNewMoon             bool      `json:"isNewMoon"`
+	Temperature           float64   `json:"temperature"`
+	Moisture              float64   `json:"moisture"`
+	Wetness               float64   `json:"wetness"`
+	Precipitation         string    `json:"precipitation"`
+	IsRaining             bool      `json:"isRaining"`
+	IsSnowing             bool      `json:"isSnowing"`
+	IsLunarHailing        bool      `json:"isLunarHailing"`
+	IsAcidRaining         bool      `json:"isAcidRaining"`
+	SnowLevel             float64   `json:"snowLevel"`
+	IsSnowCovered         bool      `json:"isSnowCovered"`
+	IsAlterAwake          bool      `json:"isAlterAwake"`
+	NightmarePhase        string    `json:"nightmarePhase"`
+	WorldInfoTs           time.Time `json:"worldInfoTs,omitempty"`
+	Error                 string    `json:"error"`
+	Ts                    time.Time `json:"ts,omitempty"`
 }
 
 // WorldHistoryPoint is one point in a world's resource history ring.

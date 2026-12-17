@@ -210,6 +210,26 @@ func TestParseSnapshotPayloadEscaping(t *testing.T) {
 	}
 }
 
+func TestParseSnapshotPayloadWorldInfo(t *testing.T) {
+	raw := []byte(`{"schemaVersion":1,"world":{"day":12,"time":0.5,"timeInPhase":0.25,"phase":"dusk","isCave":false,"season":"winter","elapsedDaysInSeason":3,"remainingDaysInSeason":17,"seasonProgress":0.15,"moonPhase":"full","isWaxingMoon":false,"isFullMoon":true,"isNewMoon":false,"temperature":-3.5,"moisture":0.2,"wetness":0.4,"precipitation":"snow","isRaining":false,"isSnowing":true,"isLunarHailing":false,"isAcidRaining":false,"snowLevel":0.6,"isSnowCovered":true,"isAlterAwake":false,"nightmarePhase":"none"},"players":[]}`)
+	payload, err := parseSnapshotPayload(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	world := payload.World
+	if !world.HasData() || world.Day != 12 || world.Time != 0.5 || world.TimeInPhase != 0.25 || world.Phase != "dusk" ||
+		world.Season != "winter" || world.RemainingDaysInSeason != 17 || world.MoonPhase != "full" || !world.IsFullMoon ||
+		world.Temperature != -3.5 || world.Precipitation != "snow" || !world.IsSnowing || world.SnowLevel != 0.6 || !world.IsSnowCovered {
+		t.Fatalf("unexpected world info: %+v", world)
+	}
+	cmd := buildSnapshotCommand("rid")
+	for _, field := range []string{"pair('world'", "timeInPhase", "remainingDaysInSeason", "moonPhase", "precipitation", "snowLevel"} {
+		if !strings.Contains(cmd, field) {
+			t.Fatalf("snapshot command missing %q", field)
+		}
+	}
+}
+
 func TestReadMarkerChunkedMultiline(t *testing.T) {
 	dir, err := os.MkdirTemp("", "playerstate-marker-*")
 	if err != nil {

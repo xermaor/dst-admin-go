@@ -231,9 +231,13 @@ func (s *Service) recordWorldSample(ws WorldState, now time.Time) (WorldState, *
 			delete(s.stoppedAt, ws.UUID)
 		}
 	}
-	ws.Day = 0
-	ws.Season = ""
-	ws.Phase = ""
+	if ws.Running {
+		if previous, exists := s.worlds[ws.UUID]; exists && previous.Running {
+			copyWorldInfo(&ws, previous)
+		}
+	} else {
+		clearWorldInfo(&ws)
+	}
 	s.worlds[ws.UUID] = ws
 
 	point := WorldHistoryPoint{
@@ -411,6 +415,7 @@ func (s *Service) applyPlayerSnapshots(results []playerstate.WorldSnapshot, ts t
 		ts = s.nowTime()
 	}
 	playerPayloads := make([]PlayersSnapshot, 0, len(results))
+	worldPayloads := make([]WorldState, 0, len(results))
 	playerUpdates := make([]PlayerUpdate, 0)
 	var alerts []Alert
 
@@ -441,7 +446,11 @@ func (s *Service) applyPlayerSnapshots(results []playerstate.WorldSnapshot, ts t
 		s.players[worldUUID] = snapshot
 		if state, ok := s.worlds[worldUUID]; ok {
 			state.PlayersOnline = len(players)
+			if ws.World.HasData() {
+				applyWorldInfo(&state, ws.World, ts)
+			}
 			s.worlds[worldUUID] = state
+			worldPayloads = append(worldPayloads, state)
 		}
 		playerPayloads = append(playerPayloads, snapshot)
 		for _, p := range players {
@@ -547,6 +556,9 @@ func (s *Service) applyPlayerSnapshots(results []playerstate.WorldSnapshot, ts t
 	}
 	s.mu.Unlock()
 
+	for _, payload := range worldPayloads {
+		s.publish("world", payload)
+	}
 	for _, payload := range playerPayloads {
 		s.publish("players", payload)
 	}
@@ -556,6 +568,69 @@ func (s *Service) applyPlayerSnapshots(results []playerstate.WorldSnapshot, ts t
 	for _, alert := range alerts {
 		s.PublishAlert(alert)
 	}
+}
+
+func copyWorldInfo(dst *WorldState, src WorldState) {
+	dst.Day = src.Day
+	dst.DayProgress = src.DayProgress
+	dst.Phase = src.Phase
+	dst.PhaseProgress = src.PhaseProgress
+	dst.IsCave = src.IsCave
+	dst.Season = src.Season
+	dst.ElapsedDaysInSeason = src.ElapsedDaysInSeason
+	dst.RemainingDaysInSeason = src.RemainingDaysInSeason
+	dst.SeasonProgress = src.SeasonProgress
+	dst.MoonPhase = src.MoonPhase
+	dst.IsWaxingMoon = src.IsWaxingMoon
+	dst.IsFullMoon = src.IsFullMoon
+	dst.IsNewMoon = src.IsNewMoon
+	dst.Temperature = src.Temperature
+	dst.Moisture = src.Moisture
+	dst.Wetness = src.Wetness
+	dst.Precipitation = src.Precipitation
+	dst.IsRaining = src.IsRaining
+	dst.IsSnowing = src.IsSnowing
+	dst.IsLunarHailing = src.IsLunarHailing
+	dst.IsAcidRaining = src.IsAcidRaining
+	dst.SnowLevel = src.SnowLevel
+	dst.IsSnowCovered = src.IsSnowCovered
+	dst.IsAlterAwake = src.IsAlterAwake
+	dst.NightmarePhase = src.NightmarePhase
+	dst.WorldInfoTs = src.WorldInfoTs
+}
+
+func clearWorldInfo(ws *WorldState) {
+	var empty WorldState
+	copyWorldInfo(ws, empty)
+}
+
+func applyWorldInfo(ws *WorldState, info playerstate.WorldInfo, ts time.Time) {
+	ws.Day = info.Day
+	ws.DayProgress = info.Time
+	ws.Phase = info.Phase
+	ws.PhaseProgress = info.TimeInPhase
+	ws.IsCave = info.IsCave
+	ws.Season = info.Season
+	ws.ElapsedDaysInSeason = info.ElapsedDaysInSeason
+	ws.RemainingDaysInSeason = info.RemainingDaysInSeason
+	ws.SeasonProgress = info.SeasonProgress
+	ws.MoonPhase = info.MoonPhase
+	ws.IsWaxingMoon = info.IsWaxingMoon
+	ws.IsFullMoon = info.IsFullMoon
+	ws.IsNewMoon = info.IsNewMoon
+	ws.Temperature = info.Temperature
+	ws.Moisture = info.Moisture
+	ws.Wetness = info.Wetness
+	ws.Precipitation = info.Precipitation
+	ws.IsRaining = info.IsRaining
+	ws.IsSnowing = info.IsSnowing
+	ws.IsLunarHailing = info.IsLunarHailing
+	ws.IsAcidRaining = info.IsAcidRaining
+	ws.SnowLevel = info.SnowLevel
+	ws.IsSnowCovered = info.IsSnowCovered
+	ws.IsAlterAwake = info.IsAlterAwake
+	ws.NightmarePhase = info.NightmarePhase
+	ws.WorldInfoTs = ts
 }
 
 func parsePercent(raw string) float64 {

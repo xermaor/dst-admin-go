@@ -312,6 +312,93 @@ func TestTickWorldMetricsUptimeAndOfflineAlert(t *testing.T) {
 	}
 }
 
+func TestApplyPlayerSnapshotPublishesAndPreservesWorldInfo(t *testing.T) {
+	clock := newTestClock()
+	svc := newTestService()
+	svc.now = clock.Now
+	defer svc.Hub().Close()
+	proc := newFakeProcess()
+	svc.gameProc = proc
+	svc.worldsProvider = func() []levelConfig.LevelInfo {
+		return []levelConfig.LevelInfo{{
+			IsMaster:  true,
+			LevelName: "Forest",
+			Uuid:      "Master",
+			ServerIni: levelConfig.ServerIni{IsMaster: true},
+		}}
+	}
+	proc.running["Master"] = true
+	svc.tickWorld(context.Background())
+
+	sub, err := svc.Hub().Subscribe(svc.Scope(), []string{"world"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+
+	svc.applyPlayerSnapshots([]playerstate.WorldSnapshot{{
+		WorldUUID: "Master",
+		World: playerstate.WorldInfo{
+			Day:                   12,
+			Time:                  0.5,
+			TimeInPhase:           0.25,
+			Phase:                 "dusk",
+			Season:                "winter",
+			ElapsedDaysInSeason:   3,
+			RemainingDaysInSeason: 17,
+			SeasonProgress:        0.15,
+			MoonPhase:             "full",
+			IsFullMoon:            true,
+			Temperature:           -3.5,
+			Moisture:              0.2,
+			Wetness:               0.4,
+			Precipitation:         "snow",
+			IsSnowing:             true,
+			SnowLevel:             0.6,
+			IsSnowCovered:         true,
+		},
+	}}, clock.Now())
+
+	ev := recvHubEvent(t, sub.C)
+	if ev.Topic != "world" {
+		t.Fatalf("topic = %q", ev.Topic)
+	}
+	var state WorldState
+	if err := json.Unmarshal(ev.Payload, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Day != 12 || state.DayProgress != 0.5 || state.Phase != "dusk" || state.PhaseProgress != 0.25 ||
+		state.Season != "winter" || state.RemainingDaysInSeason != 17 || state.MoonPhase != "full" || !state.IsFullMoon ||
+		state.Temperature != -3.5 || state.Precipitation != "snow" || !state.IsSnowing || state.SnowLevel != 0.6 ||
+		!state.IsSnowCovered || state.WorldInfoTs.IsZero() {
+		t.Fatalf("unexpected world info state: %+v", state)
+	}
+
+	// Regular world sampling keeps the last live environment snapshot.
+	clock.Advance(3 * time.Second)
+	svc.tickWorld(context.Background())
+	ev = recvHubEvent(t, sub.C)
+	var preserved WorldState
+	if err := json.Unmarshal(ev.Payload, &preserved); err != nil {
+		t.Fatal(err)
+	}
+	if preserved.Day != 12 || preserved.Season != "winter" || preserved.Phase != "dusk" || preserved.Temperature != -3.5 {
+		t.Fatalf("world info was reset by process tick: %+v", preserved)
+	}
+
+	// Stopping the world clears stale environment data.
+	proc.running["Master"] = false
+	svc.tickWorld(context.Background())
+	ev = recvHubEvent(t, sub.C)
+	var stopped WorldState
+	if err := json.Unmarshal(ev.Payload, &stopped); err != nil {
+		t.Fatal(err)
+	}
+	if stopped.Running || stopped.Day != 0 || stopped.Season != "" || stopped.Phase != "" || stopped.WorldInfoTs != (time.Time{}) {
+		t.Fatalf("stopped world kept stale info: %+v", stopped)
+	}
+}
+
 func TestStoppedWorldClearsPlayersAndPublishesEmptySnapshot(t *testing.T) {
 	clock := newTestClock()
 	svc := newTestService()

@@ -27,6 +27,7 @@ func buildSnapshotCommand(requestID string) string {
 type snapshotPayload struct {
 	SchemaVersion int              `json:"schemaVersion"`
 	Error         string           `json:"error"`
+	World         WorldInfo        `json:"world"`
 	Players       []PlayerSnapshot `json:"players"`
 }
 

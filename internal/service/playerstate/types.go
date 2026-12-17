@@ -87,10 +87,45 @@ type PlayerDetail struct {
 	RecentEvents []Event         `json:"recentEvents"`
 }
 
+// WorldInfo is the live environment state sampled from TheWorld.state.
+type WorldInfo struct {
+	Day                   float64 `json:"day"`
+	Time                  float64 `json:"time"`
+	TimeInPhase           float64 `json:"timeInPhase"`
+	Phase                 string  `json:"phase"`
+	IsCave                bool    `json:"isCave"`
+	Season                string  `json:"season"`
+	ElapsedDaysInSeason   float64 `json:"elapsedDaysInSeason"`
+	RemainingDaysInSeason float64 `json:"remainingDaysInSeason"`
+	SeasonProgress        float64 `json:"seasonProgress"`
+	MoonPhase             string  `json:"moonPhase"`
+	IsWaxingMoon          bool    `json:"isWaxingMoon"`
+	IsFullMoon            bool    `json:"isFullMoon"`
+	IsNewMoon             bool    `json:"isNewMoon"`
+	Temperature           float64 `json:"temperature"`
+	Moisture              float64 `json:"moisture"`
+	Wetness               float64 `json:"wetness"`
+	Precipitation         string  `json:"precipitation"`
+	IsRaining             bool    `json:"isRaining"`
+	IsSnowing             bool    `json:"isSnowing"`
+	IsLunarHailing        bool    `json:"isLunarHailing"`
+	IsAcidRaining         bool    `json:"isAcidRaining"`
+	SnowLevel             float64 `json:"snowLevel"`
+	IsSnowCovered         bool    `json:"isSnowCovered"`
+	IsAlterAwake          bool    `json:"isAlterAwake"`
+	NightmarePhase        string  `json:"nightmarePhase"`
+}
+
+// HasData reports whether the snapshot contained world environment fields.
+func (w WorldInfo) HasData() bool {
+	return w.Day > 0 || w.Season != "" || w.Phase != "" || w.MoonPhase != "" || w.Temperature != 0
+}
+
 // WorldSnapshot is one world's snapshot response.
 type WorldSnapshot struct {
 	WorldUUID   string           `json:"worldUuid"`
 	RequestedAt time.Time        `json:"requestedAt"`
+	World       WorldInfo        `json:"world"`
 	Players     []PlayerSnapshot `json:"players"`
 }
 

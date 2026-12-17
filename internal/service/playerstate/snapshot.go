@@ -293,6 +293,7 @@ func (s *Service) collectSnapshot(ctx context.Context, cluster string, lv levelC
 	return WorldSnapshot{
 		WorldUUID:   lv.Uuid,
 		RequestedAt: time.Now().UTC(),
+		World:       payload.World,
 		Players:     players,
 	}, nil
 }
