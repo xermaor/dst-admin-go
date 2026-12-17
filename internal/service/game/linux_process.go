@@ -106,32 +106,56 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string, managed bool, 
 	}
 	executable := target.executable
 	prefix := target.prefix
-	args := []string{"-d", "-m", "-S", sessionName}
+	commandArgs := make([]string, 0, 12+len(patchEnv)+len(prefix))
 	if managed {
-		args = append(args, "env")
-		args = append(args, patchEnv...)
+		commandArgs = append(commandArgs, "env")
+		commandArgs = append(commandArgs, patchEnv...)
 	}
-	args = append(args, prefix...)
-	args = append(args, executable, "-console", "-cluster", clusterName, "-shard", levelName)
+	commandArgs = append(commandArgs, prefix...)
+	commandArgs = append(commandArgs, executable, "-console", "-cluster", clusterName, "-shard", levelName)
 	if binDir == "bin64" && !target.legacyJIT {
 		if vmType := levelConfig.VMTypeFromRuntimeMode(effectiveMode); vmType != "" {
-			args = append(args, "-lua_vm_type="+vmType)
+			commandArgs = append(commandArgs, "-lua_vm_type="+vmType)
 		}
 	}
 
 	if ugcDirectory != "" {
-		args = append(args, "-ugc_directory", ugcDirectory)
+		commandArgs = append(commandArgs, "-ugc_directory", ugcDirectory)
 	}
 	if persistent_storage_root != "" {
-		args = append(args, "-persistent_storage_root", persistent_storage_root)
+		commandArgs = append(commandArgs, "-persistent_storage_root", persistent_storage_root)
 	}
 	if conf_dir != "" {
-		args = append(args, "-conf_dir", conf_dir)
+		commandArgs = append(commandArgs, "-conf_dir", conf_dir)
 	}
-	cmd := exec.Command("screen", args...)
+	cmd := exec.Command("screen", screenLaunchArgs(sessionName, commandArgs)...)
 	cmd.Dir = filepath.Join(dstInstallDir, binDir)
 	log.Println("正在启动世界", "cluster:", clusterName, "level:", levelName, "补丁由面板管理:", managed)
 	return cmd.Run()
+}
+
+// shellQuoteArg safely quotes one launcher argument for the sh -c command used
+// by screen.
+func shellQuoteArg(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'"'"'`) + "'"
+}
+
+// screenLaunchArgs keeps stdin attached to screen's PTY so screen -X stuff can
+// still deliver console commands, while redirecting stdout/stderr away from
+// the PTY. Detached screen windows can stop draining stdout (for example while
+// loading many workshop mods), which blocks DST on a full PTY write buffer and
+// makes world startup hang indefinitely. DST writes its own server_log.txt, so
+// console output does not need the PTY.
+func screenLaunchArgs(sessionName string, commandArgs []string) []string {
+	quoted := make([]string, len(commandArgs))
+	for i, arg := range commandArgs {
+		quoted[i] = shellQuoteArg(arg)
+	}
+	command := strings.Join(quoted, " ") + " >/dev/null 2>&1"
+	return []string{"-d", "-m", "-S", sessionName, "sh", "-c", command}
 }
 
 type linuxLaunchTarget struct {
