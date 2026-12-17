@@ -1,39 +1,41 @@
 package workbench
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
+	"context"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
-//go:embed assets/artwork-pack.tar.gz
-var embeddedPack []byte
-
 const (
+	storeDirName       = "workbench-artwork"
+	packsDirName       = "packs"
+	activeFileName     = "active.json"
+	packFormatVersion  = 1
 	maxCatalogBytes    = 4 << 20
-	maxImageBytes      = 256 << 10
-	maxReadmeBytes     = 64 << 10
-	maxInstalledBytes  = 32 << 20
-	maxArchiveEntries  = 10002
+	maxMetaBytes       = 64 << 10
+	maxActiveBytes     = 64 << 10
+	maxImageBytes      = 512 << 10
 	prefabIDPattern    = `^[a-z0-9_]{1,64}$`
-	imagePathPattern   = `^images/[a-f0-9]{24}\.webp$`
+	versionPattern     = `^[A-Za-z0-9._-]{1,64}$`
+	prefabImagePattern = `^images/[a-f0-9]{24}\.png$`
 	artworkRoutePrefix = "/api/v2/workbench/artwork/"
 )
 
 var (
 	prefabIDRegex  = regexp.MustCompile(prefabIDPattern)
-	imagePathRegex = regexp.MustCompile(imagePathPattern)
+	versionRegex   = regexp.MustCompile(versionPattern)
+	imagePathRegex = regexp.MustCompile(prefabImagePattern)
 )
 
 // Entry is one searchable prefab in the workbench catalog.
@@ -45,7 +47,7 @@ type Entry struct {
 	ImageURL string `json:"imageUrl,omitempty"`
 }
 
-// Catalog is the read-only content of the embedded artwork pack.
+// Catalog is the read-only content of the active artwork pack.
 type Catalog struct {
 	GameVersion string  `json:"gameVersion"`
 	Entities    int     `json:"entities"`
@@ -53,272 +55,471 @@ type Catalog struct {
 	Items       []Entry `json:"items"`
 }
 
-// Artwork is the raw WebP payload and validator token for one prefab icon.
+// Artwork is one prefab icon from the active pack.
 type Artwork struct {
-	Data []byte
-	ETag string
+	Data        []byte
+	ETag        string
+	ContentType string
 }
 
-// Service serves the embedded workbench entity catalog and its WebP artwork.
+// Status describes the active external pack and background sync state.
+type Status struct {
+	Ready       bool   `json:"ready"`
+	Syncing     bool   `json:"syncing"`
+	GameVersion string `json:"gameVersion,omitempty"`
+	Version     string `json:"version,omitempty"`
+	Entities    int    `json:"entities"`
+	Illustrated int    `json:"illustrated"`
+	Images      int    `json:"images"`
+	GeneratedAt string `json:"generatedAt,omitempty"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
+	Source      string `json:"source,omitempty"`
+	LastError   string `json:"lastError,omitempty"`
+}
+
+type diskCatalog struct {
+	GameVersion string     `json:"gameVersion"`
+	Entities    int        `json:"entities"`
+	Illustrated int        `json:"illustrated"`
+	Items       []diskItem `json:"items"`
+}
+
+type diskItem struct {
+	ID       string `json:"id"`
+	NameZhCN string `json:"nameZhCN"`
+	NameEn   string `json:"nameEn"`
+	Type     string `json:"type"`
+	Image    string `json:"image,omitempty"`
+}
+
+type packMeta struct {
+	FormatVersion int    `json:"formatVersion"`
+	Version       string `json:"version"`
+	GameVersion   string `json:"gameVersion"`
+	Entities      int    `json:"entities"`
+	Illustrated   int    `json:"illustrated"`
+	Images        int    `json:"images"`
+	GeneratedAt   string `json:"generatedAt"`
+	Source        string `json:"source"`
+}
+
+type activePointer struct {
+	Pack      string `json:"pack"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+type loadedPack struct {
+	catalog    Catalog
+	imagePaths map[string]string
+	meta       packMeta
+}
+
+// Service manages external artwork packs stored under <dataDir>/workbench-artwork.
 type Service struct {
-	archive  []byte
-	once     sync.Once
-	loadErr  error
-	catalog  Catalog
-	images   map[string]Artwork
-	byPrefab map[string]string
+	dataDir  string
+	storeDir string
+	now      func() time.Time
+
+	mu         sync.RWMutex
+	catalog    Catalog
+	imagePaths map[string]string
+	meta       packMeta
+	ready      bool
+	updatedAt  string
+	lastError  string
+	syncing    bool
+	resolver   func(cluster string) (string, error)
+	syncMu     sync.Mutex
 }
 
-// New returns a service backed by the pack embedded in the binary.
-func New() *Service {
-	return &Service{archive: embeddedPack}
-}
-
-// NewFromArchive builds a service from an explicit pack archive. It is used by
-// tests and lets callers validate a pack without relying on the embedded copy.
-func NewFromArchive(data []byte) (*Service, error) {
-	svc := &Service{archive: data}
-	if err := svc.load(); err != nil {
-		return nil, err
+// New returns a service reading packs from dataDir/workbench-artwork. A missing
+// pack is not an error: the API returns an empty catalog until Sync runs.
+func New(dataDir string) *Service {
+	svc := &Service{
+		dataDir:    dataDir,
+		now:        time.Now,
+		catalog:    Catalog{Items: []Entry{}},
+		imagePaths: map[string]string{},
 	}
-	return svc, nil
+	if strings.TrimSpace(dataDir) != "" {
+		svc.storeDir = filepath.Join(dataDir, storeDirName)
+		if err := svc.reloadActive(); err != nil {
+			svc.lastError = err.Error()
+		}
+	}
+	return svc
 }
 
-func (s *Service) load() error {
-	s.once.Do(func() {
-		s.loadErr = s.parseArchive()
-	})
-	return s.loadErr
+// SetInstallDirResolver configures how a cluster maps to its DST install dir.
+func (s *Service) SetInstallDirResolver(fn func(cluster string) (string, error)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.resolver = fn
+	s.mu.Unlock()
 }
 
-func readLimited(r io.Reader, limit int) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+func readFileLimited(path string, limit int) ([]byte, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > limit {
-		return nil, fmt.Errorf("file exceeds %d byte limit", limit)
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", path)
 	}
-	return data, nil
+	if info.Size() > int64(limit) {
+		return nil, fmt.Errorf("%s exceeds %d byte limit", path, limit)
+	}
+	return os.ReadFile(path)
 }
 
-func cleanArchiveName(name string) (string, error) {
-	if strings.Contains(name, "\\") {
-		return "", fmt.Errorf("invalid archive path %q", name)
+func safePackDir(storeDir, relative string) (string, error) {
+	relative = strings.TrimSpace(strings.ReplaceAll(relative, "\\", "/"))
+	if relative == "" || strings.HasPrefix(relative, "/") || strings.Contains(relative, "..") {
+		return "", fmt.Errorf("invalid pack path %q", relative)
 	}
-	cleaned := path.Clean(name)
-	if cleaned != name || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") || cleaned == ".." {
-		return "", fmt.Errorf("invalid archive path %q", name)
+	cleaned := path.Clean(relative)
+	if cleaned != relative || !strings.HasPrefix(cleaned, packsDirName+"/") {
+		return "", fmt.Errorf("invalid pack path %q", relative)
 	}
-	if !strings.HasPrefix(cleaned, "workbench/") {
-		return "", fmt.Errorf("unexpected archive path %q", name)
+	dir := filepath.Join(storeDir, filepath.FromSlash(cleaned))
+	base := filepath.Clean(storeDir) + string(os.PathSeparator)
+	if !strings.HasPrefix(filepath.Clean(dir)+string(os.PathSeparator), base) {
+		return "", fmt.Errorf("pack path escapes store: %q", relative)
 	}
-	return strings.TrimPrefix(cleaned, "workbench/"), nil
+	return dir, nil
 }
 
-func (s *Service) parseArchive() error {
-	if len(s.archive) == 0 {
-		return errors.New("workbench artwork pack is empty")
-	}
-	gz, err := gzip.NewReader(bytes.NewReader(s.archive))
+func loadPackDir(packDir string) (loadedPack, error) {
+	metaBytes, err := readFileLimited(filepath.Join(packDir, "pack.json"), maxMetaBytes)
 	if err != nil {
-		return fmt.Errorf("open artwork pack: %w", err)
+		return loadedPack{}, fmt.Errorf("read pack.json: %w", err)
 	}
-	defer gz.Close()
-
-	tr := tar.NewReader(gz)
-	var catalogBytes []byte
-	rawImages := make(map[string][]byte)
-	entries := 0
-	installedBytes := 0
-
-	for {
-		header, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read artwork pack: %w", err)
-		}
-		entries++
-		if entries > maxArchiveEntries {
-			return errors.New("artwork pack has too many entries")
-		}
-		if header.Typeflag == tar.TypeDir {
-			continue
-		}
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
-			return fmt.Errorf("unsupported archive entry type for %q", header.Name)
-		}
-		if header.Size < 0 {
-			return fmt.Errorf("invalid archive entry size for %q", header.Name)
-		}
-		name, err := cleanArchiveName(header.Name)
-		if err != nil {
-			return err
-		}
-		var data []byte
-		switch {
-		case name == "catalog.json":
-			if header.Size > maxCatalogBytes {
-				return errors.New("catalog.json is too large")
-			}
-			data, err = readLimited(tr, maxCatalogBytes)
-			if err != nil {
-				return fmt.Errorf("read catalog.json: %w", err)
-			}
-			if catalogBytes != nil {
-				return errors.New("duplicate catalog.json in artwork pack")
-			}
-			catalogBytes = data
-		case name == "README.txt":
-			if header.Size > maxReadmeBytes {
-				return errors.New("README.txt is too large")
-			}
-			if _, err := io.Copy(io.Discard, tr); err != nil {
-				return fmt.Errorf("read README.txt: %w", err)
-			}
-		case imagePathRegex.MatchString(name):
-			if header.Size > maxImageBytes {
-				return fmt.Errorf("image %q is too large", name)
-			}
-			data, err = readLimited(tr, maxImageBytes)
-			if err != nil {
-				return fmt.Errorf("read image %q: %w", name, err)
-			}
-			if len(data) < 12 || !bytes.Equal(data[:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
-				return fmt.Errorf("image %q is not WebP", name)
-			}
-			if _, exists := rawImages[name]; exists {
-				return fmt.Errorf("duplicate image %q", name)
-			}
-			rawImages[name] = data
-		default:
-			return fmt.Errorf("unexpected file %q in artwork pack", name)
-		}
-		installedBytes += len(data)
-		if installedBytes > maxInstalledBytes {
-			return errors.New("artwork pack payload exceeds size limit")
-		}
+	var meta packMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		return loadedPack{}, fmt.Errorf("parse pack.json: %w", err)
 	}
-	if catalogBytes == nil {
-		return errors.New("artwork pack is missing catalog.json")
+	if meta.FormatVersion != packFormatVersion {
+		return loadedPack{}, fmt.Errorf("unsupported pack format %d", meta.FormatVersion)
 	}
-	if len(rawImages) == 0 {
-		return errors.New("artwork pack has no images")
+	if strings.TrimSpace(meta.GameVersion) == "" {
+		return loadedPack{}, errors.New("pack.json is missing gameVersion")
+	}
+	catalogBytes, err := readFileLimited(filepath.Join(packDir, "catalog.json"), maxCatalogBytes)
+	if err != nil {
+		return loadedPack{}, fmt.Errorf("read catalog.json: %w", err)
+	}
+	var disk diskCatalog
+	if err := json.Unmarshal(catalogBytes, &disk); err != nil {
+		return loadedPack{}, fmt.Errorf("parse catalog.json: %w", err)
+	}
+	if disk.GameVersion != meta.GameVersion {
+		return loadedPack{}, errors.New("catalog gameVersion does not match pack.json")
+	}
+	if len(disk.Items) == 0 || disk.Entities != len(disk.Items) || meta.Entities != len(disk.Items) {
+		return loadedPack{}, errors.New("catalog entity count mismatch")
 	}
 
-	var raw struct {
-		GameVersion string `json:"gameVersion"`
-		Entities    int    `json:"entities"`
-		Illustrated int    `json:"illustrated"`
-		Items       []struct {
-			ID       string `json:"id"`
-			NameZhCN string `json:"nameZhCN"`
-			NameEn   string `json:"nameEn"`
-			Type     string `json:"type"`
-			Image    string `json:"image"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal(catalogBytes, &raw); err != nil {
-		return fmt.Errorf("parse catalog.json: %w", err)
-	}
-	if strings.TrimSpace(raw.GameVersion) == "" {
-		return errors.New("catalog.json is missing gameVersion")
-	}
-	if len(raw.Items) == 0 || raw.Entities != len(raw.Items) {
-		return errors.New("catalog.json entity count mismatch")
-	}
-
-	images := make(map[string]Artwork, len(rawImages))
-	for name, data := range rawImages {
-		sum := sha256.Sum256(data)
-		images[name] = Artwork{
-			Data: data,
-			ETag: hex.EncodeToString(sum[:8]),
-		}
-	}
-
-	items := make([]Entry, 0, len(raw.Items))
-	byPrefab := make(map[string]string, len(raw.Items))
-	usedImages := make(map[string]struct{}, len(images))
-	seen := make(map[string]struct{}, len(raw.Items))
+	items := make([]Entry, 0, len(disk.Items))
+	imagePaths := make(map[string]string, len(disk.Items))
+	seen := make(map[string]struct{}, len(disk.Items))
+	usedImages := make(map[string]struct{})
 	illustrated := 0
-	for _, rawItem := range raw.Items {
-		if !prefabIDRegex.MatchString(rawItem.ID) {
-			return fmt.Errorf("invalid prefab id %q", rawItem.ID)
+	for _, item := range disk.Items {
+		if !prefabIDRegex.MatchString(item.ID) {
+			return loadedPack{}, fmt.Errorf("invalid prefab id %q", item.ID)
 		}
-		if _, exists := seen[rawItem.ID]; exists {
-			return fmt.Errorf("duplicate prefab id %q", rawItem.ID)
+		if _, exists := seen[item.ID]; exists {
+			return loadedPack{}, fmt.Errorf("duplicate prefab id %q", item.ID)
 		}
-		seen[rawItem.ID] = struct{}{}
+		seen[item.ID] = struct{}{}
 		entry := Entry{
-			ID:       rawItem.ID,
-			NameZhCN: rawItem.NameZhCN,
-			NameEn:   rawItem.NameEn,
-			Type:     rawItem.Type,
+			ID:       item.ID,
+			NameZhCN: item.NameZhCN,
+			NameEn:   item.NameEn,
+			Type:     item.Type,
 		}
-		if rawItem.Image != "" {
-			if !imagePathRegex.MatchString(rawItem.Image) {
-				return fmt.Errorf("invalid image path %q for prefab %q", rawItem.Image, rawItem.ID)
+		if item.Image != "" {
+			if !imagePathRegex.MatchString(item.Image) {
+				return loadedPack{}, fmt.Errorf("invalid image path %q for prefab %q", item.Image, item.ID)
 			}
-			if _, exists := images[rawItem.Image]; !exists {
-				return fmt.Errorf("missing image %q for prefab %q", rawItem.Image, rawItem.ID)
+			fullPath := filepath.Join(packDir, filepath.FromSlash(item.Image))
+			info, statErr := os.Stat(fullPath)
+			if statErr != nil || info.IsDir() {
+				return loadedPack{}, fmt.Errorf("missing image %q for prefab %q", item.Image, item.ID)
+			}
+			if info.Size() < 8 || info.Size() > maxImageBytes {
+				return loadedPack{}, fmt.Errorf("image %q has invalid size %d", item.Image, info.Size())
 			}
 			illustrated++
-			entry.ImageURL = artworkRoutePrefix + rawItem.ID
-			byPrefab[rawItem.ID] = rawItem.Image
-			usedImages[rawItem.Image] = struct{}{}
+			entry.ImageURL = artworkRoutePrefix + item.ID
+			imagePaths[item.ID] = fullPath
+			usedImages[item.Image] = struct{}{}
 		}
 		items = append(items, entry)
 	}
-	if raw.Illustrated != illustrated {
-		return errors.New("catalog.json illustrated count mismatch")
+	if disk.Illustrated != illustrated || meta.Illustrated != illustrated {
+		return loadedPack{}, errors.New("catalog illustrated count mismatch")
 	}
-	if len(usedImages) != len(images) {
-		return errors.New("artwork pack contains unreferenced images")
+	if meta.Images != len(usedImages) {
+		return loadedPack{}, errors.New("catalog image count mismatch")
 	}
+	return loadedPack{
+		catalog: Catalog{
+			GameVersion: disk.GameVersion,
+			Entities:    len(items),
+			Illustrated: illustrated,
+			Items:       items,
+		},
+		imagePaths: imagePaths,
+		meta:       meta,
+	}, nil
+}
 
-	s.catalog = Catalog{
-		GameVersion: raw.GameVersion,
-		Entities:    len(items),
-		Illustrated: illustrated,
-		Items:       items,
+func (s *Service) reloadActive() error {
+	activePath := filepath.Join(s.storeDir, activeFileName)
+	activeBytes, err := readFileLimited(activePath, maxActiveBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read active.json: %w", err)
 	}
-	s.images = images
-	s.byPrefab = byPrefab
+	var pointer activePointer
+	if err := json.Unmarshal(activeBytes, &pointer); err != nil {
+		return fmt.Errorf("parse active.json: %w", err)
+	}
+	packDir, err := safePackDir(s.storeDir, pointer.Pack)
+	if err != nil {
+		return err
+	}
+	loaded, err := loadPackDir(packDir)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.catalog = loaded.catalog
+	s.imagePaths = loaded.imagePaths
+	s.meta = loaded.meta
+	s.updatedAt = pointer.UpdatedAt
+	s.ready = true
+	s.lastError = ""
+	s.mu.Unlock()
 	return nil
 }
 
-// Catalog returns the loaded prefab catalog.
+// Catalog returns the active pack catalog, or an empty catalog when no pack is
+// installed yet.
 func (s *Service) Catalog() (Catalog, error) {
 	if s == nil {
-		return Catalog{}, errors.New("workbench service is nil")
+		return Catalog{Items: []Entry{}}, nil
 	}
-	if err := s.load(); err != nil {
-		return Catalog{}, err
-	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.catalog, nil
 }
 
-// Artwork returns the icon bytes for a prefab, if that prefab has an image.
+// Artwork returns the PNG bytes for a prefab icon.
 func (s *Service) Artwork(prefab string) (Artwork, bool, error) {
 	if s == nil {
-		return Artwork{}, false, errors.New("workbench service is nil")
+		return Artwork{}, false, nil
 	}
 	if !prefabIDRegex.MatchString(prefab) {
 		return Artwork{}, false, nil
 	}
-	if err := s.load(); err != nil {
-		return Artwork{}, false, err
-	}
-	imagePath, ok := s.byPrefab[prefab]
-	if !ok {
+	s.mu.RLock()
+	filePath, ok := s.imagePaths[prefab]
+	ready := s.ready
+	s.mu.RUnlock()
+	if !ready || !ok {
 		return Artwork{}, false, nil
 	}
-	art, ok := s.images[imagePath]
-	if !ok {
-		return Artwork{}, false, fmt.Errorf("missing artwork for prefab %q", prefab)
+	data, err := readFileLimited(filePath, maxImageBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Artwork{}, false, nil
+		}
+		return Artwork{}, false, err
 	}
-	return art, true, nil
+	if len(data) < 8 || !bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return Artwork{}, false, errors.New("stored artwork is not a PNG")
+	}
+	stem := strings.TrimSuffix(filepath.Base(filePath), ".png")
+	return Artwork{Data: data, ETag: stem, ContentType: "image/png"}, true, nil
+}
+
+// Status returns the active pack metadata and sync state.
+func (s *Service) Status() Status {
+	if s == nil {
+		return Status{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	status := Status{
+		Ready:       s.ready,
+		Syncing:     s.syncing,
+		Entities:    s.meta.Entities,
+		Illustrated: s.meta.Illustrated,
+		Images:      s.meta.Images,
+		GeneratedAt: s.meta.GeneratedAt,
+		UpdatedAt:   s.updatedAt,
+		Source:      s.meta.Source,
+		LastError:   s.lastError,
+	}
+	if s.ready {
+		status.GameVersion = s.meta.GameVersion
+		status.Version = s.meta.Version
+	}
+	return status
+}
+
+// Sync checks the cluster's DST installation and regenerates the external pack
+// when the game build or pack format changes. With force=true it always rebuilds.
+func (s *Service) Sync(ctx context.Context, cluster string, force bool) (status Status, err error) {
+	if s == nil {
+		return Status{}, errors.New("workbench service is nil")
+	}
+	if s.dataDir == "" || s.storeDir == "" {
+		return s.Status(), errors.New("未配置数据目录，无法保存资源包")
+	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.mu.Lock()
+	resolver := s.resolver
+	s.syncing = true
+	s.lastError = ""
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.syncing = false
+		s.mu.Unlock()
+		status = s.Status()
+	}()
+
+	fail := func(err error) (Status, error) {
+		s.mu.Lock()
+		s.lastError = err.Error()
+		s.mu.Unlock()
+		return s.Status(), err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if resolver == nil {
+		return fail(errors.New("未配置 DST 安装目录解析器"))
+	}
+	installDir, err := resolver(cluster)
+	if err != nil {
+		return fail(err)
+	}
+	if strings.TrimSpace(installDir) == "" {
+		return fail(errors.New("未配置 DST 安装目录"))
+	}
+	versionBytes, err := readFileLimited(filepath.Join(installDir, "version.txt"), 4096)
+	if err != nil {
+		return fail(fmt.Errorf("读取 DST 版本失败: %w", err))
+	}
+	gameVersion := strings.TrimSpace(string(versionBytes))
+	if !versionRegex.MatchString(gameVersion) {
+		return fail(fmt.Errorf("无效的 DST 版本号 %q", gameVersion))
+	}
+
+	s.mu.RLock()
+	ready, meta := s.ready, s.meta
+	s.mu.RUnlock()
+	if !force && ready && meta.GameVersion == gameVersion && meta.FormatVersion == packFormatVersion {
+		return s.Status(), nil
+	}
+
+	packsRoot := filepath.Join(s.storeDir, packsDirName)
+	if err := os.MkdirAll(packsRoot, 0o755); err != nil {
+		return fail(fmt.Errorf("创建资源包目录失败: %w", err))
+	}
+	tmpDir, err := os.MkdirTemp(packsRoot, ".tmp-"+strings.ReplaceAll(gameVersion, "..", "_")+"-")
+	if err != nil {
+		return fail(fmt.Errorf("创建临时资源包目录失败: %w", err))
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	if _, err := generatePack(ctx, installDir, tmpDir, gameVersion, s.now); err != nil {
+		return fail(err)
+	}
+	unique := fmt.Sprintf("%s-%d", strings.ReplaceAll(gameVersion, "..", "_"), s.now().UnixNano())
+	finalDir := filepath.Join(packsRoot, unique)
+	if err := os.Rename(tmpDir, finalDir); err != nil {
+		return fail(fmt.Errorf("保存新资源包失败: %w", err))
+	}
+	renamed = true
+	cleanupFinal := true
+	defer func() {
+		if cleanupFinal {
+			_ = os.RemoveAll(finalDir)
+		}
+	}()
+	loaded, err := loadPackDir(finalDir)
+	if err != nil {
+		return fail(fmt.Errorf("校验新资源包失败: %w", err))
+	}
+	relativePack := path.Join(packsDirName, unique)
+	updatedAt := s.now().UTC().Format(time.RFC3339)
+	if err := s.writeActivePointer(relativePack, updatedAt); err != nil {
+		return fail(fmt.Errorf("切换资源包失败: %w", err))
+	}
+	cleanupFinal = false
+	s.mu.Lock()
+	s.catalog = loaded.catalog
+	s.imagePaths = loaded.imagePaths
+	s.meta = loaded.meta
+	s.updatedAt = updatedAt
+	s.ready = true
+	s.lastError = ""
+	s.mu.Unlock()
+
+	if entries, readErr := os.ReadDir(packsRoot); readErr == nil {
+		for _, entry := range entries {
+			if entry.IsDir() && entry.Name() != unique {
+				_ = os.RemoveAll(filepath.Join(packsRoot, entry.Name()))
+			}
+		}
+	}
+	return s.Status(), nil
+}
+
+func (s *Service) writeActivePointer(relativePack, updatedAt string) error {
+	data, err := json.Marshal(activePointer{Pack: relativePack, UpdatedAt: updatedAt})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.storeDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.storeDir, ".active-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, filepath.Join(s.storeDir, activeFileName))
+}
+
+func digestBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }

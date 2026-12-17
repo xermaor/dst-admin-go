@@ -40,6 +40,7 @@ import (
 	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/statistics"
 	"dst-admin-go/internal/service/webLink"
+	"dst-admin-go/internal/service/workbench"
 	"dst-admin-go/internal/service/world"
 	"dst-admin-go/internal/worker"
 
@@ -84,6 +85,7 @@ type App struct {
 	Schedule   *schedule.ScheduleService
 	AutoCheck  *autoCheck.Service
 	FlPatch    *flpatch.Service
+	Workbench  *workbench.Service
 
 	initErr   error
 	ready     atomic.Bool
@@ -151,6 +153,7 @@ func (a *App) Register(engine *gin.Engine) {
 		Schedule:   a.Schedule,
 		AutoCheck:  a.AutoCheck,
 		FlPatch:    a.FlPatch,
+		Workbench:  a.Workbench,
 		Ready: func() (bool, string) {
 			if a.initErr != nil {
 				return false, "configuration invalid: " + a.initErr.Error()

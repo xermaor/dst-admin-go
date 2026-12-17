@@ -1720,6 +1720,22 @@ func buildOpenAPISpec() map[string]any {
 				"items":       map[string]any{"type": "array", "items": refSchema("WorkbenchEntry")},
 			},
 		},
+		"WorkbenchPackStatus": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"ready":       boolProp("是否已有可用资源包"),
+				"syncing":     boolProp("是否正在同步"),
+				"gameVersion": strProp("资源包对应的游戏版本"),
+				"version":     strProp("资源包版本"),
+				"entities":    intProp("实体数量"),
+				"illustrated": intProp("有图实体数量"),
+				"images":      intProp("图片数量"),
+				"generatedAt": strProp("生成时间"),
+				"updatedAt":   strProp("激活时间"),
+				"source":      strProp("生成来源安装目录"),
+				"lastError":   strProp("最近一次同步错误"),
+			},
+		},
 	}
 
 	initRequest := objectSchema(
@@ -2770,12 +2786,61 @@ func buildOpenAPISpec() map[string]any {
 			"get": operationWithProduces("查看实体图标", "workbench", []any{
 				pathParam("prefab", "string", "实体 prefab"),
 			}, map[string]any{
-				"200": binaryResponse("WebP 实体图标", "image/webp", "WebP image bytes"),
+				"200": binaryResponse("PNG 实体图标", "image/png", "PNG image bytes"),
 				"304": map[string]any{"description": "图片未变更"},
 				"401": errorUnauthorized,
 				"404": errorNotFound,
 				"500": errorInternal,
-			}, false, []string{"image/webp"}),
+			}, false, []string{"image/png"}),
+		},
+		"/workbench/pack": map[string]any{
+			"get": operation(
+				"工作台资源包状态",
+				"workbench",
+				nil,
+				map[string]any{
+					"200": jsonResponse("资源包状态", 200, "success", map[string]any{
+						"ready":       true,
+						"syncing":     false,
+						"gameVersion": "765779",
+						"version":     "765779.1",
+						"entities":    5894,
+						"illustrated": 4303,
+						"images":      4223,
+						"generatedAt": "2026-01-01T00:00:00Z",
+						"updatedAt":   "2026-01-01T00:00:00Z",
+						"source":      "/opt/dst",
+					}, "WorkbenchPackStatus"),
+					"401": errorUnauthorized,
+					"500": errorInternal,
+				},
+				false,
+			),
+		},
+		"/workbench/pack/sync": map[string]any{
+			"post": operation(
+				"同步工作台资源包",
+				"workbench",
+				[]any{
+					idempotencyHeader,
+					bodyParam("body", objectSchema(nil, map[string]any{"force": boolProp("强制重新生成")}), false),
+				},
+				map[string]any{
+					"200": jsonResponse("同步完成", 200, "success", map[string]any{
+						"ready":       true,
+						"syncing":     false,
+						"gameVersion": "765779",
+						"version":     "765779.1",
+						"entities":    5894,
+						"illustrated": 4303,
+						"images":      4223,
+					}, "WorkbenchPackStatus"),
+					"400": errorInvalidParams,
+					"401": errorUnauthorized,
+					"500": errorInternal,
+				},
+				false,
+			),
 		},
 		"/players/operations": map[string]any{
 			"get": operation(

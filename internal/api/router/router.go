@@ -79,6 +79,7 @@ type Deps struct {
 	Schedule   *schedule.ScheduleService
 	AutoCheck  *autoCheck.Service
 	FlPatch    *flpatch.Service
+	Workbench  *workbench.Service
 	StartedAt  time.Time
 	Ready      func() (bool, string)
 }
@@ -162,7 +163,11 @@ func Register(engine *gin.Engine, deps Deps) {
 	if deps.PlayerOps != nil {
 		handler.NewV2PlayerOpsHandler(deps.PlayerOps).RegisterProtected(protected)
 	}
-	handler.NewV2WorkbenchHandler(workbench.New()).RegisterProtected(protected)
+	workbenchService := deps.Workbench
+	if workbenchService == nil {
+		workbenchService = workbench.New("")
+	}
+	handler.NewV2WorkbenchHandler(workbenchService).RegisterProtected(protected)
 	if deps.Monitor != nil {
 		handler.NewV2MonitorHandler(deps.Monitor).RegisterProtected(protected)
 	}

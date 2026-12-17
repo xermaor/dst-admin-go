@@ -41,8 +41,10 @@ import (
 	"dst-admin-go/internal/service/statistics"
 	"dst-admin-go/internal/service/update"
 	"dst-admin-go/internal/service/webLink"
+	"dst-admin-go/internal/service/workbench"
 	"dst-admin-go/internal/service/world"
 	"encoding/hex"
+	"errors"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -80,8 +82,27 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 
 	// core services
 	dstConfigService := dstConfig.NewDstConfig(cfg, db)
+	workbenchService := workbench.New(cfg.DataDir)
+	workbenchService.SetInstallDirResolver(func(cluster string) (string, error) {
+		dstCfg, err := dstConfigService.GetDstConfig(cluster)
+		if err != nil {
+			return "", err
+		}
+		dir := strings.TrimSpace(dstCfg.Force_install_dir)
+		if dir == "" {
+			return "", errors.New("未配置 DST 安装目录")
+		}
+		if dstCfg.Beta == 1 {
+			dir += "-beta"
+		}
+		return dir, nil
+	})
 	modDownloadService := moddownload.NewService(dstConfigService, cfg.DataDir)
 	updateService := update.NewUpdateService(dstConfigService, modDownloadService)
+	updateService = update.WithAfterUpdate(updateService, func(cluster string) error {
+		_, err := workbenchService.Sync(context.Background(), cluster, false)
+		return err
+	})
 	resolverService, err := archive.NewPathResolver(cfg, dstConfigService)
 	if err != nil {
 		log.Println("初始化路径解析服务失败:", err)
@@ -274,6 +295,7 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 	core.Schedule = scheduleService
 	core.AutoCheck = autoCheckService
 	core.FlPatch = patchService
+	core.Workbench = workbenchService
 	core.Register(engine)
 
 	app.Collector = collector
@@ -288,6 +310,13 @@ func NewApp(cfg *config.Config, db *gorm.DB) *App {
 // Start launches background services under the given parent context.
 func (a *App) Start(ctx context.Context) {
 	a.App.Start(ctx)
+	if a.Workbench != nil {
+		go func() {
+			if _, err := a.Workbench.Sync(ctx, "", false); err != nil {
+				log.Println("初始化工作台资源包失败:", err)
+			}
+		}()
+	}
 	if a.Collector != nil {
 		a.Collector.Start(ctx)
 	}

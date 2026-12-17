@@ -1,12 +1,12 @@
 package handler
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"dst-admin-go/internal/service/workbench"
@@ -14,44 +14,37 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func buildWorkbenchTestArchive(t *testing.T) []byte {
+func writeWorkbenchHandlerPack(t *testing.T, dataDir string) {
 	t.Helper()
-	catalog := []byte(`{"gameVersion":"test-1","entities":2,"illustrated":1,"items":[{"id":"twigs","nameZhCN":"树枝","nameEn":"Twigs","type":"item","image":"images/0123456789abcdef01234567.webp"},{"id":"rock","nameZhCN":"岩石","nameEn":"Rock","type":"structure"}]}`)
-	image := append([]byte("RIFF\x00\x00\x00\x00WEBP"), []byte("payload")...)
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	for _, entry := range []struct {
-		name string
-		data []byte
-	}{
-		{"workbench/catalog.json", catalog},
-		{"workbench/images/0123456789abcdef01234567.webp", image},
-	} {
-		hdr := &tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.data))}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatalf("write tar header: %v", err)
-		}
-		if _, err := tw.Write(entry.data); err != nil {
-			t.Fatalf("write tar body: %v", err)
-		}
+	storeDir := filepath.Join(dataDir, "workbench-artwork")
+	packDir := filepath.Join(storeDir, "packs", "test-pack")
+	if err := os.MkdirAll(filepath.Join(packDir, "images"), 0o755); err != nil {
+		t.Fatalf("mkdir pack: %v", err)
 	}
-	if err := tw.Close(); err != nil {
-		t.Fatalf("close tar: %v", err)
+	image := []byte("\x89PNG\r\n\x1a\npayload")
+	if err := os.WriteFile(filepath.Join(packDir, "images", "0123456789abcdef01234567.png"), image, 0o644); err != nil {
+		t.Fatalf("write image: %v", err)
 	}
-	if err := gz.Close(); err != nil {
-		t.Fatalf("close gzip: %v", err)
+	catalog := `{"gameVersion":"test-1","entities":2,"illustrated":1,"items":[{"id":"twigs","nameZhCN":"树枝","nameEn":"Twigs","type":"item","image":"images/0123456789abcdef01234567.png"},{"id":"rock","nameZhCN":"岩石","nameEn":"Rock","type":"structure"}]}`
+	meta := `{"formatVersion":1,"version":"test-1.1","gameVersion":"test-1","entities":2,"illustrated":1,"images":1,"generatedAt":"2026-01-01T00:00:00Z","source":"/dst"}`
+	if err := os.WriteFile(filepath.Join(packDir, "catalog.json"), []byte(catalog), 0o644); err != nil {
+		t.Fatalf("write catalog: %v", err)
 	}
-	return buf.Bytes()
+	if err := os.WriteFile(filepath.Join(packDir, "pack.json"), []byte(meta), 0o644); err != nil {
+		t.Fatalf("write pack meta: %v", err)
+	}
+	active := `{"pack":"packs/test-pack","updatedAt":"2026-01-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(storeDir, "active.json"), []byte(active), 0o644); err != nil {
+		t.Fatalf("write active: %v", err)
+	}
 }
 
 func newWorkbenchTestEngine(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	svc, err := workbench.NewFromArchive(buildWorkbenchTestArchive(t))
-	if err != nil {
-		t.Fatalf("NewFromArchive: %v", err)
-	}
+	dataDir := t.TempDir()
+	writeWorkbenchHandlerPack(t, dataDir)
+	svc := workbench.New(dataDir)
 	r := gin.New()
 	NewV2WorkbenchHandler(svc).RegisterProtected(r.Group("/api/v2"))
 	return r
@@ -95,11 +88,11 @@ func TestV2WorkbenchCatalogAndArtwork(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("artwork status = %d body=%s", w.Code, w.Body.String())
 	}
-	if w.Header().Get("Content-Type") != "image/webp" {
+	if w.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("Content-Type = %q", w.Header().Get("Content-Type"))
 	}
-	if !bytes.HasPrefix(w.Body.Bytes(), []byte("RIFF")) {
-		t.Fatalf("artwork body is not WebP: %q", w.Body.Bytes())
+	if !bytes.HasPrefix(w.Body.Bytes(), []byte("\x89PNG\r\n\x1a\n")) {
+		t.Fatalf("artwork body is not PNG: %q", w.Body.Bytes())
 	}
 	etag := w.Header().Get("ETag")
 	if etag == "" {
@@ -120,16 +113,42 @@ func TestV2WorkbenchCatalogAndArtwork(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("missing artwork status = %d body=%s", w.Code, w.Body.String())
 	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/workbench/pack", nil)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("pack status = %d body=%s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode pack status: %v", err)
+	}
+	if env.Code != 200 {
+		t.Fatalf("pack status envelope: %s", w.Body.String())
+	}
+}
+
+func TestV2WorkbenchSyncRequiresIdempotencyKey(t *testing.T) {
+	r := newWorkbenchTestEngine(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/workbench/pack/sync", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("sync without idempotency key status = %d body=%s", w.Code, w.Body.String())
+	}
 }
 
 func TestV2WorkbenchHandlerWithoutService(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	NewV2WorkbenchHandler(nil).RegisterProtected(r.Group("/api/v2"))
-	req := httptest.NewRequest(http.MethodGet, "/api/v2/workbench/catalog", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("nil service status = %d body=%s", w.Code, w.Body.String())
+	for _, path := range []string{"/api/v2/workbench/catalog", "/api/v2/workbench/pack", "/api/v2/workbench/artwork/twigs"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("nil service %s status = %d body=%s", path, w.Code, w.Body.String())
+		}
 	}
 }
