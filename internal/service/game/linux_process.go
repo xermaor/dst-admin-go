@@ -2,6 +2,7 @@ package game
 
 import (
 	"bytes"
+	luajitlauncher "dst-admin-go/internal/luajit/launcher"
 	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/flpatch"
@@ -54,17 +55,17 @@ func (p *LinuxProcess) Start(clusterName, levelName string) error {
 	if err := p.repair.Ensure(clusterName); err != nil {
 		return err
 	}
-	if _, _, _, err := p.patch.LaunchSettings(clusterName); err != nil {
-		return err
-	}
-	err := p.stop(clusterName, levelName)
+	managed, _, patchEnv, err := p.patch.LaunchSettings(clusterName)
 	if err != nil {
 		return err
 	}
-	return p.launchLevel(clusterName, levelName)
+	if err := p.stop(clusterName, levelName); err != nil {
+		return err
+	}
+	return p.launchLevel(clusterName, levelName, managed, patchEnv)
 }
 
-func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
+func (p *LinuxProcess) launchLevel(clusterName, levelName string, managed bool, patchEnv []string) error {
 	cluster, err := p.dstConfig.GetDstConfig(clusterName)
 	if err != nil {
 		return err
@@ -91,13 +92,18 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	ugcDirectory := cluster.Ugc_directory
 	persistent_storage_root := cluster.Persistent_storage_root
 	conf_dir := cluster.Conf_dir
-	managed, _, patchEnv, err := p.patch.LaunchSettings(clusterName)
-	if err != nil {
-		return err
-	}
 	sessionName := p.SessionName(clusterName, levelName)
 	target := resolveLinuxLaunchTarget(bin, dstInstallDir, effectiveMode)
 	binDir := target.binDir
+	if binDir == "bin64" {
+		changed, upgradeErr := luajitlauncher.EnsureManaged(dstInstallDir)
+		if upgradeErr != nil {
+			return upgradeErr
+		}
+		if changed {
+			log.Println("已自动升级 LuaJIT 托管启动器（补全注入环境并迁移 libInjector.so）")
+		}
+	}
 	executable := target.executable
 	prefix := target.prefix
 	args := []string{"-d", "-m", "-S", sessionName}
@@ -220,25 +226,33 @@ func (p *LinuxProcess) Stop(clusterName, levelName string) error {
 	return p.stop(clusterName, levelName)
 }
 
-// stop 内部实现，不加锁，供 Start 等方法内部调用
+// stop 内部实现，不加锁，供 Start 等方法内部使用
 func (p *LinuxProcess) stop(clusterName, levelName string) error {
-	p.shutdownLevel(clusterName, levelName)
-	time.Sleep(3 * time.Second)
+	running, err := p.Status(clusterName, levelName)
+	if err == nil && !running {
+		// 世界未运行时直接返回，避免启动流程白白等待 3 秒。
+		return nil
+	}
 
-	if ok, err := p.Status(clusterName, levelName); err == nil && ok {
-		var i uint8 = 1
-		for {
-			if ok, err := p.Status(clusterName, levelName); err == nil && ok {
-				break
-			}
-			p.shutdownLevel(clusterName, levelName)
-			log.Println("正在第", i, "次stop世界", "cluster: ", clusterName, "level: ", levelName)
-			time.Sleep(1 * time.Second)
-			i++
-			if i > 3 {
-				break
-			}
+	_ = p.shutdownLevel(clusterName, levelName)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ok, statusErr := p.Status(clusterName, levelName); statusErr == nil && !ok {
+			return nil
 		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	for i := uint8(1); i <= 3; i++ {
+		if ok, statusErr := p.Status(clusterName, levelName); statusErr == nil && !ok {
+			return nil
+		}
+		_ = p.shutdownLevel(clusterName, levelName)
+		log.Println("正在第", i, "次stop世界", "cluster: ", clusterName, "level: ", levelName)
+		time.Sleep(1 * time.Second)
+	}
+	if ok, statusErr := p.Status(clusterName, levelName); statusErr == nil && !ok {
+		return nil
 	}
 	log.Println("使用kill命令强制结束世界", "cluster: ", clusterName, "level: ", levelName)
 	return p.killLevel(clusterName, levelName)
@@ -251,10 +265,11 @@ func (p *LinuxProcess) StartAll(clusterName string) error {
 	if err := p.repair.Ensure(clusterName); err != nil {
 		return err
 	}
-	if _, _, _, err := p.patch.LaunchSettings(clusterName); err != nil {
+	managed, _, patchEnv, err := p.patch.LaunchSettings(clusterName)
+	if err != nil {
 		return err
 	}
-	err := p.stopAll(clusterName)
+	err = p.stopAll(clusterName)
 	if err != nil {
 		return err
 	}
@@ -275,7 +290,7 @@ func (p *LinuxProcess) StartAll(clusterName string) error {
 				}
 			}()
 			levelName := config.LevelList[i].File
-			err := p.launchLevel(clusterName, levelName)
+			err := p.launchLevel(clusterName, levelName, managed, patchEnv)
 			if err != nil {
 				log.Println(err)
 				errorsByLevel[i] = fmt.Errorf("%s: %w", levelName, err)

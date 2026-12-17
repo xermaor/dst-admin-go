@@ -120,8 +120,20 @@ func TestInstallerInstallInspectAndUninstall(t *testing.T) {
 	if !strings.HasPrefix(wrapper, launcherPrefixText) {
 		t.Fatalf("binary is not managed wrapper: %q", wrapper)
 	}
-	if !strings.Contains(wrapper, `"$@"`) || !strings.Contains(wrapper, "exec \"") || !strings.Contains(wrapper, "_1\"") {
-		t.Fatalf("wrapper missing exec arguments: %q", wrapper)
+	for _, want := range []string{
+		`exec "$bin_dir/` + filepath.Base(layout.BinaryOriginal) + `" "$@"`,
+		`export LD_PRELOAD="$bin_dir/lib64/libInjector.so"`,
+		`export DS_LUAJIT_INJECTOR="$mod_root/libInjector.so"`,
+		`export DS_LUAJIT_INJECTOR_DIR="$mod_root"`,
+		`export DS_LUAJIT_PLUGIN_DIR="$mod_root/plugins"`,
+		"flock -s -n 9 || exit 75",
+	} {
+		if !strings.Contains(wrapper, want) {
+			t.Fatalf("wrapper missing %q: %s", want, wrapper)
+		}
+	}
+	if filepath.Dir(layout.LibInjector) != filepath.Join(layout.Root, "bin64", "lib64") {
+		t.Fatalf("libInjector dir = %q", filepath.Dir(layout.LibInjector))
 	}
 	if got := mustReadTestFile(t, layout.BinaryOriginal); got != string(original) {
 		t.Fatalf("binary original mismatch")
@@ -156,6 +168,62 @@ func TestInstallerInstallInspectAndUninstall(t *testing.T) {
 	after := inst.Inspect()
 	if after.Installed || after.CanEnable || after.NeedsRepair || len(after.Issues) != 0 {
 		t.Fatalf("unexpected state after uninstall: %+v", after)
+	}
+}
+
+func TestEnsureManagedLauncherUpgradesOldWrapper(t *testing.T) {
+	layout, original := newTestLayout(t)
+	legacyDir := filepath.Join(layout.Root, "lib64")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	injector := fakeELFHeader()
+	legacyStub := filepath.Join(legacyDir, "libInjector.so")
+	if err := os.WriteFile(legacyStub, injector, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layout.BinaryOriginal, original, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldWrapper := launcherPrefixText + "export LD_LIBRARY_PATH=\"/tmp/lib64:$LD_LIBRARY_PATH\"\nexec \"" + layout.BinaryOriginal + "\" \"$@\"\n"
+	if err := os.WriteFile(layout.Binary, []byte(oldWrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := EnsureManagedLauncher(layout.Root)
+	if err != nil || !changed {
+		t.Fatalf("EnsureManagedLauncher changed=%v err=%v", changed, err)
+	}
+	wrapper := mustReadTestFile(t, layout.Binary)
+	for _, want := range []string{
+		`export LD_PRELOAD="$bin_dir/lib64/libInjector.so"`,
+		`export DS_LUAJIT_INJECTOR="$mod_root/libInjector.so"`,
+		`export DS_LUAJIT_PLUGIN_DIR="$mod_root/plugins"`,
+		"flock -s -n 9 || exit 75",
+	} {
+		if !strings.Contains(wrapper, want) {
+			t.Fatalf("upgraded wrapper missing %q: %s", want, wrapper)
+		}
+	}
+	if got := mustReadTestFile(t, layout.LibInjector); got != string(injector) {
+		t.Fatal("injector stub was not migrated to bin64/lib64")
+	}
+	if got := mustReadTestFile(t, layout.BinaryOriginal); got != string(original) {
+		t.Fatal("original binary changed during launcher upgrade")
+	}
+	// Second call is a no-op.
+	changed, err = EnsureManagedLauncher(layout.Root)
+	if err != nil || changed {
+		t.Fatalf("second EnsureManagedLauncher changed=%v err=%v", changed, err)
+	}
+	// Unmanaged ELF binaries are left untouched.
+	elfLayout, _ := newTestLayout(t)
+	elfBefore := mustReadTestFile(t, elfLayout.Binary)
+	changed, err = EnsureManagedLauncher(elfLayout.Root)
+	if err != nil || changed {
+		t.Fatalf("unmanaged EnsureManagedLauncher changed=%v err=%v", changed, err)
+	}
+	if got := mustReadTestFile(t, elfLayout.Binary); got != elfBefore {
+		t.Fatal("unmanaged binary was modified")
 	}
 }
 

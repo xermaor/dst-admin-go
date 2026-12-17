@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"dst-admin-go/internal/luajit/launcher"
 	"dst-admin-go/internal/platform/fsutil"
 	"dst-admin-go/internal/platform/locks"
 )
@@ -324,7 +325,7 @@ func (i *Installer) Inspect() InstallState {
 	if data, err := os.ReadFile(layout.Marker); err == nil {
 		markerMatches = strings.TrimSpace(string(data)) == strings.TrimSpace(layout.ModDir)
 	}
-	libExists := regularFileExists(layout.LibInjector)
+	libExists := regularFileExists(layout.LibInjector) || regularFileExists(legacyLibInjectorPath(layout.Root))
 
 	if modExists {
 		state.PackageVersion = readPackageVersion(layout.ModDir)
@@ -399,31 +400,12 @@ func (i *Installer) report(onProgress func(stage string, percent int, detail str
 	}
 }
 
-func escapeShellDoubleQuoted(value string) string {
-	replacer := strings.NewReplacer(
-		`\`, `\\`,
-		`"`, `\"`,
-		`$`, `\$`,
-		"`", "\\`",
-	)
-	return replacer.Replace(value)
-}
-
 func launcherScript(layout *InstallLayout) []byte {
-	modLibDir := filepath.Join(layout.ModDir, "bin64", "linux", "lib64")
-	var b strings.Builder
-	b.WriteString(launcherPrefixText)
-	b.WriteString(`export LD_LIBRARY_PATH="`)
-	b.WriteString(escapeShellDoubleQuoted(layout.LibDir))
-	b.WriteString(":")
-	b.WriteString(escapeShellDoubleQuoted(modLibDir))
-	b.WriteString(`:$LD_LIBRARY_PATH"`)
-	b.WriteByte('\n')
-	b.WriteString(`exec "`)
-	b.WriteString(escapeShellDoubleQuoted(layout.BinaryOriginal))
-	b.WriteString(`" "$@"`)
-	b.WriteByte('\n')
-	return []byte(b.String())
+	script, err := launcher.Script(layout.Root)
+	if err != nil {
+		return []byte(launcherPrefixText)
+	}
+	return script
 }
 
 func fileSHA256(path string) (string, error) {
@@ -775,7 +757,6 @@ func (i *Installer) Uninstall(ctx context.Context, onProgress func(stage string,
 			return rollback(fmt.Errorf("移除 %s 失败: %w", rel, err))
 		}
 	}
-
 	i.report(onProgress, "restore", 65, "恢复原版启动入口")
 	originalExists := regularFileExists(layout.BinaryOriginal)
 	isWrapper := regularFileExists(layout.Binary) && hasLauncherPrefix(layout.Binary)
@@ -799,6 +780,7 @@ func (i *Installer) Uninstall(ctx context.Context, onProgress func(stage string,
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交卸载事务失败: %w", err)
 	}
+	_ = os.Remove(legacyLibInjectorPath(layout.Root))
 	i.report(onProgress, "done", 100, "LuaJIT2 已卸载")
 	return nil
 }

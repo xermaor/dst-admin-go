@@ -9,16 +9,17 @@ import (
 	"runtime"
 	"strings"
 
+	"dst-admin-go/internal/luajit/launcher"
 	"dst-admin-go/internal/platform/config"
 	"dst-admin-go/internal/service/dstConfig"
 )
 
 const (
-	dstBinaryRelative  = "bin64/dontstarve_dedicated_server_nullrenderer_x64"
-	dstServerBinary    = "dontstarve_dedicated_server_nullrenderer_x64"
-	launcherPrefixText = "#!/bin/sh\n# DST Admin LuaJIT launcher v1\n"
-	lockFileName       = ".dst-admin-luajit.lock"
-	transactionDirName = ".dst-admin-luajit-transaction"
+	dstBinaryRelative  = "bin64/" + launcher.BinaryName
+	dstServerBinary    = launcher.BinaryName
+	launcherPrefixText = launcher.Prefix
+	lockFileName       = launcher.LockName
+	transactionDirName = launcher.TransactionDirName
 )
 
 // InstallLayout describes every filesystem path used by a LuaJIT2
@@ -120,7 +121,9 @@ func ResolveLayout(cfg *config.Config, dstCfg dstConfig.Config) (*InstallLayout,
 func newInstallLayout(root string) *InstallLayout {
 	binary := filepath.Join(root, "bin64", dstServerBinary)
 	modDir := filepath.Join(root, "mods", "DontStarveLuaJIT2")
-	libDir := filepath.Join(root, "lib64")
+	// DST runs from bin64, so its loader searches bin64/lib64 for preloaded
+	// libraries. Keep the injector stub where the managed launcher loads it.
+	libDir := filepath.Join(root, "bin64", "lib64")
 	return &InstallLayout{
 		Root:           root,
 		Binary:         binary,
@@ -133,6 +136,11 @@ func newInstallLayout(root string) *InstallLayout {
 		Launcher:       binary,
 		TransactionDir: filepath.Join(root, transactionDirName),
 	}
+}
+
+// legacyLibInjectorPath is the stub location used by older panel builds.
+func legacyLibInjectorPath(root string) string {
+	return filepath.Join(root, "lib64", "libInjector.so")
 }
 
 func layoutRootExists(root string) bool {
