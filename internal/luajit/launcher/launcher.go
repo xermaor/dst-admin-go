@@ -59,7 +59,7 @@ func Script(root string) ([]byte, error) {
 	b.WriteString(`install_root="$bin_dir"/` + escapeDoubleQuoted(relRoot) + "\n")
 	b.WriteString(`exec 9>"$install_root/` + LockName + `"` + "\n")
 	b.WriteString("flock -s -n 9 || exit 75\n")
-	b.WriteString(`[ ! -d "$install_root/` + TransactionDirName + `" ] || exit 75` + "\n")
+	b.WriteString(`[ ! -d "$install_root/` + TransactionDirName + `" ] || rmdir "$install_root/` + TransactionDirName + `" 2>/dev/null || exit 75` + "\n")
 	b.WriteString(`export LD_LIBRARY_PATH="$bin_dir/lib64:`)
 	b.WriteString(escapeDoubleQuoted(modLibDir))
 	b.WriteString(`:$mod_root/deps${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"` + "\n")

@@ -194,6 +194,7 @@ func BeginTransaction(root string, targetRelPaths []string) (*Transaction, error
 	entries := make([]txEntry, 0, len(targets))
 	cleanup := func() {
 		_ = os.RemoveAll(txDir)
+		_ = os.Remove(txRoot)
 	}
 	for i, tgt := range targets {
 		entry := txEntry{Path: tgt.rel}
@@ -274,6 +275,7 @@ func (t *Transaction) Commit() error {
 	if err := os.RemoveAll(t.dir); err != nil {
 		return fmt.Errorf("luajit: remove transaction directory: %w", err)
 	}
+	_ = os.Remove(filepath.Dir(t.dir))
 	return nil
 }
 
@@ -292,6 +294,7 @@ func (t *Transaction) Rollback() error {
 	if err := os.RemoveAll(t.dir); err != nil {
 		return fmt.Errorf("luajit: remove transaction directory after rollback: %w", err)
 	}
+	_ = os.Remove(filepath.Dir(t.dir))
 	return nil
 }
 

@@ -66,6 +66,24 @@ func TestTransactionRollbackRestoresAndRemovesTargets(t *testing.T) {
 	if _, err := os.Stat(tx.dir); !os.IsNotExist(err) {
 		t.Fatalf("transaction directory should be removed, stat err = %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(root, transactionDirName)); !os.IsNotExist(err) {
+		t.Fatalf("transaction root should be removed after rollback, stat err = %v", err)
+	}
+}
+
+func TestTransactionCommitRemovesTransactionRoot(t *testing.T) {
+	root := t.TempDir()
+	mustWriteTestFile(t, filepath.Join(root, "target.txt"), "original")
+	tx, err := BeginTransaction(root, []string{"target.txt"})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, transactionDirName)); !os.IsNotExist(err) {
+		t.Fatalf("transaction root should be removed after commit, stat err = %v", err)
+	}
 }
 
 func TestTransactionRollbackFailurePreservesBackupAndJournal(t *testing.T) {

@@ -127,6 +127,7 @@ func TestInstallerInstallInspectAndUninstall(t *testing.T) {
 		`export DS_LUAJIT_INJECTOR_DIR="$mod_root"`,
 		`export DS_LUAJIT_PLUGIN_DIR="$mod_root/plugins"`,
 		"flock -s -n 9 || exit 75",
+		`rmdir "$install_root/.dst-admin-luajit-transaction" 2>/dev/null || exit 75`,
 	} {
 		if !strings.Contains(wrapper, want) {
 			t.Fatalf("wrapper missing %q: %s", want, wrapper)
@@ -134,6 +135,9 @@ func TestInstallerInstallInspectAndUninstall(t *testing.T) {
 	}
 	if filepath.Dir(layout.LibInjector) != filepath.Join(layout.Root, "bin64", "lib64") {
 		t.Fatalf("libInjector dir = %q", filepath.Dir(layout.LibInjector))
+	}
+	if _, err := os.Stat(layout.TransactionDir); !os.IsNotExist(err) {
+		t.Fatalf("transaction root should not remain after install: %v", err)
 	}
 	if got := mustReadTestFile(t, layout.BinaryOriginal); got != string(original) {
 		t.Fatalf("binary original mismatch")
@@ -199,6 +203,7 @@ func TestEnsureManagedLauncherUpgradesOldWrapper(t *testing.T) {
 		`export DS_LUAJIT_INJECTOR="$mod_root/libInjector.so"`,
 		`export DS_LUAJIT_PLUGIN_DIR="$mod_root/plugins"`,
 		"flock -s -n 9 || exit 75",
+		`rmdir "$install_root/.dst-admin-luajit-transaction" 2>/dev/null || exit 75`,
 	} {
 		if !strings.Contains(wrapper, want) {
 			t.Fatalf("upgraded wrapper missing %q: %s", want, wrapper)
